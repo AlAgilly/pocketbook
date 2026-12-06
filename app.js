@@ -73,11 +73,15 @@ async function doSync(manual) {
   const st = $("#syncStatus");
   st.textContent = "Syncing…";
   try {
+    let inbox = [], added = 0;
+    try { inbox = await Store.listInbox(settings.sync); added = addWalletItems(inbox); } catch (e) { console.warn("inbox", e); }
     S = await Store.sync(settings.sync, S);
+    for (const f of inbox) await Store.deleteFile(settings.sync, f.path, f.sha).catch(e => console.warn(e));
     await Store.set("state", S);
     settings.lastSync = Date.now(); await Store.set("settings", settings);
     st.textContent = "Synced " + new Date().toLocaleTimeString([], { hour: "numeric", minute: "2-digit" });
-    if (manual) toast("Synced with GitHub");
+    if (added) toast(`${added} Apple Pay purchase${added > 1 ? "s" : ""} added`, 5000);
+    else if (manual) toast("Synced with GitHub");
     render();
   } catch (e) {
     st.textContent = "Sync failed";
@@ -103,7 +107,7 @@ function accountList() {
   const set = new Set();
   for (const t of live()) { if (t.account) set.add(t.account); if (t.toAccount) set.add(t.toAccount); }
   for (const v of Object.values(S.rules.accounts || {})) set.add(v);
-  return [...set].filter(Boolean).sort();
+  return [...set].filter(a => a && a !== UNLINKED).sort();
 }
 function catOptions(type, selected) {
   const list = categoryList(type);
@@ -193,6 +197,7 @@ function overview(el) {
     <div class="page-head"><h1>Overview</h1><div class="spacer"></div>
       <div class="month-pick"><button class="icon-btn" id="mPrev" aria-label="Previous month" ${idx >= ms.length - 1 ? "disabled" : ""}>‹</button>
       <span>${monthName(m)}</span><button class="icon-btn" id="mNext" aria-label="Next month" ${idx <= 0 ? "disabled" : ""}>›</button></div></div>
+    ${bannersHTML()}
     <div class="tiles">
       <div class="tile"><div class="label">Spent</div><div class="value num">${fmt0.format(sum.spent)}</div>
         <div class="sub">${avg ? (sum.spent > avg ? "▲ " : "▼ ") + fmt0.format(Math.abs(sum.spent - avg)) + " vs 11-mo avg" : "&nbsp;"}</div></div>
@@ -216,6 +221,7 @@ function overview(el) {
       </div>
     </div>`;
 
+  bindBanners(el);
   $("#mPrev").onclick = () => { ui.month = ms[idx + 1]; render(); };
   $("#mNext").onclick = () => { ui.month = ms[idx - 1]; render(); };
   $$(".hbar", el).forEach(h => {
@@ -554,6 +560,9 @@ function importView(el) {
       <p><label class="btn primary">Choose files<input type="file" id="fileIn" multiple accept=".csv,.pdf,.xls,.xlsx,.json,text/csv,application/pdf" hidden></label></p>
       <p class="muted small">Bank CSV downloads (TD, Wealthsimple and most other banks), PC Financial PDF statements,<br>Money Manager exports (.xls/.xlsx), or a Pocketbook backup. Files never leave this device.</p>
     </div>
+    ${canFolder ? `<div class="card banner" style="margin-top:12px"><span>📂 ${folderState === "none" ? "<b>Auto-import folder:</b> pick the folder you save statement downloads to, and new files in it are imported whenever you open Pocketbook." : `<b>Auto-import folder</b> is on${settings.folderScan ? " · last checked " + new Date(settings.folderScan).toLocaleString([], { month: "short", day: "numeric", hour: "numeric", minute: "2-digit" }) : ""}.`}</span>
+      <span class="row-gap">${folderState === "none" ? `<button class="btn small primary" id="pickFolder">Choose folder…</button>` : `<button class="btn small" data-act="scan">Check now</button><button class="btn small ghost" id="pickFolder">Change</button><button class="btn small ghost" id="dropFolder">Turn off</button>`}</span></div>`
+    : `<p class="muted small" style="margin-top:10px">Tip: on a computer, Chrome or Edge can watch a folder and import new statement files automatically.</p>`}
     <div id="importResult"></div>
     ${!p ? `<details class="card" style="margin-top:16px"><summary>Where do I get my statements?</summary>
       <ul class="small">
@@ -565,6 +574,9 @@ function importView(el) {
       </ul>
       <p class="small muted">Import as often as you like — anything already in the app is recognised and skipped.</p></details>` : ""}`;
   const drop = $("#drop");
+  bindBanners(el);
+  if ($("#pickFolder")) $("#pickFolder").onclick = pickFolder;
+  if ($("#dropFolder")) $("#dropFolder").onclick = async () => { await Store.set("folder", null); folderState = "none"; render(); };
   $("#fileIn").onchange = e => handleFiles(e.target.files);
   drop.ondragover = e => { e.preventDefault(); drop.classList.add("over"); };
   drop.ondragleave = () => drop.classList.remove("over");
@@ -577,6 +589,7 @@ function drawImport() {
   const counts = { new: 0, exists: 0, dup: 0, skipped: 0 };
   for (const t of p.txs) counts[t.status]++;
   const sel = p.txs.filter(t => t.include).length;
+  const confirms = p.txs.filter(t => t.status === "exists" && t.matchId && S.txs[t.matchId]?.source === "wallet" && !S.txs[t.matchId].confirmed).length;
   const accts = accountList();
   const tabs = [["new", `New (${counts.new})`], ["exists", `Already have (${counts.exists + counts.dup})`], ["skipped", `Skipped (${counts.skipped})`], ["all", "All"]];
   const rows = p.txs.filter(t => ui.importTab === "all" || t.status === ui.importTab || (ui.importTab === "exists" && t.status === "dup"));
@@ -597,7 +610,7 @@ function drawImport() {
       <div class="seg" id="impTabs">${tabs.map(([k, l]) => `<button data-k="${k}" class="${ui.importTab === k ? "on" : ""}">${l}</button>`).join("")}</div>
       <div class="spacer"></div>
       <button class="btn" id="impCancel">Clear</button>
-      <button class="btn primary" id="impGo" ${sel ? "" : "disabled"}>Add ${sel} transaction${sel === 1 ? "" : "s"}</button>
+      <button class="btn primary" id="impGo" ${sel || confirms ? "" : "disabled"}>${sel ? `Add ${sel} transaction${sel === 1 ? "" : "s"}` : `Confirm ${confirms} Apple Pay purchase${confirms === 1 ? "" : "s"}`}</button>
     </div>
     <p class="muted small" style="margin:-4px 0 10px">${counts.new ? `Anything marked <span class="flag"></span> will wait for you in Review. You can change categories now or later.` : "Nothing new in these files — it's all already in the app."}</p>
     <div class="table-wrap" style="max-height:60vh">
@@ -630,25 +643,166 @@ function drawImport() {
   });
   if ($("#impCancel")) $("#impCancel").onclick = () => { ui.pending = null; render(); };
   if ($("#impGo")) $("#impGo").onclick = () => {
-    const now = Date.now();
-    let n = 0;
-    for (const t of p.txs) {
-      if (!t.include) continue;
-      const { include, status, match, file, ...rest } = t;
-      S.txs[t.id] = { ...rest, file: file || "", updatedAt: now };
-      n++;
-    }
-    // Money Manager history brings its categories along
-    for (const t of p.txs) if (t.include && t.category && t.type !== E.TRANSFER) {
-      const key = t.type === E.INCOME ? "income" : "expense";
-      if (!S.categories[key].some(c => c.name === t.category)) S.categories[key].push({ name: t.category, subs: [] });
-    }
+    const n = commitImport(p.txs);
+    const keys = p.files.map(f => f.seenKey).filter(Boolean);
+    if (keys.length) Store.get("seenFiles").then(seen => { seen = seen || {}; keys.forEach(k => (seen[k] = 1)); Store.set("seenFiles", seen); });
     ui.pending = null;
-    save({ categories: true });
     const rv = live().filter(t => t.review).length;
-    toast(`Added ${n} transactions${rv ? ` · ${rv} to review` : ""}`, 5000);
+    toast(n ? `Added ${n} transactions${rv ? ` · ${rv} to review` : ""}` : "Apple Pay purchases matched to your statement", 5000);
     location.hash = rv ? "review" : "overview";
   };
+}
+
+/** Add the included rows of a convert() result. Returns how many were added. */
+function commitImport(txs) {
+  const now = Date.now();
+  let n = 0;
+  for (const t of txs) {
+    // a statement line that matches an Apple Pay entry confirms it: keep the entry, attach the bank's wording
+    if (t.status === "exists" && t.matchId && S.txs[t.matchId]?.source === "wallet" && !S.txs[t.matchId].confirmed)
+      touch(S.txs[t.matchId], { raw: t.raw, confirmed: true });
+    if (!t.include) continue;
+    const { include, status, match, matchId, file, ...rest } = t;
+    S.txs[t.id] = { ...rest, file: file || "", updatedAt: now };
+    n++;
+  }
+  // Money Manager history brings its categories along
+  for (const t of txs) if (t.include && t.category && t.type !== E.TRANSFER) {
+    const key = t.type === E.INCOME ? "income" : "expense";
+    if (!S.categories[key].some(c => c.name === t.category)) S.categories[key].push({ name: t.category, subs: [] });
+  }
+  save({ categories: true });
+  return n;
+}
+
+// ============================================================ watched folder
+// Chrome/Edge on a computer can keep access to a folder; new statement files in it are imported on open.
+const canFolder = "showDirectoryPicker" in window;
+let folderState = "none"; // none | needs-permission | ok
+
+async function folderHandle() { try { return await Store.get("folder"); } catch { return null; } }
+
+async function pickFolder() {
+  try {
+    const h = await window.showDirectoryPicker({ id: "pocketbook-statements", mode: "read" });
+    await Store.set("folder", h);
+    await Store.set("seenFiles", {});
+    await scanFolder(true);
+  } catch (e) { if (e.name !== "AbortError") toast("Couldn't open that folder: " + e.message, 6000); }
+}
+
+async function scanFolder(interactive) {
+  const h = await folderHandle();
+  if (!h) { folderState = "none"; return; }
+  let perm = await h.queryPermission({ mode: "read" });
+  if (perm !== "granted" && interactive) perm = await h.requestPermission({ mode: "read" });
+  if (perm !== "granted") { folderState = "needs-permission"; render(); return; }
+  folderState = "ok";
+  const seen = (await Store.get("seenFiles")) || {};
+  const fresh = [];
+  async function walk(dir, depth, prefix) {
+    for await (const entry of dir.values()) {
+      if (entry.kind === "directory") { if (depth < 3) await walk(entry, depth + 1, prefix + entry.name + "/"); continue; }
+      if (!/\.(csv|pdf|xlsx?|json)$/i.test(entry.name) || entry.name.startsWith("~$")) continue;
+      const f = await entry.getFile();
+      const key = prefix + f.name + "|" + f.size + "|" + f.lastModified;
+      if (!seen[key]) fresh.push({ f, key });
+    }
+  }
+  try { await walk(h, 0, ""); } catch (e) { toast("Couldn't read the folder: " + e.message, 6000); return; }
+  settings.folderScan = Date.now(); Store.set("settings", settings);
+  if (!fresh.length) { if (interactive) toast("No new files in " + h.name); render(); return; }
+  toast(`Reading ${fresh.length} new file${fresh.length > 1 ? "s" : ""} from ${h.name}…`, 60000);
+  const parsed = [];
+  for (const { f, key } of fresh) { try { const r = await readFile(f); r.key = key; parsed.push(r); } catch { seen[key] = 1; } }
+  const json = parsed.filter(p => p.kind === "json");
+  for (const j of json) { seen[j.key] = 1; try { const d = JSON.parse(j.text); if (d.txs && d.rules) await restoreBackup(d); } catch {} }
+  const files = parsed.filter(p => p.kind !== "json");
+  const res = E.convert(files, S.rules, live());
+  const unsure = res.info.filter(i => i.needsAccount).map(i => i.name);
+  if (unsure.length) {
+    // can't tell which account some files belong to: hand them to the Import page for a quick look
+    for (const p of files) if (!unsure.includes(p.name)) seen[p.key] = 1;
+    commitImport(res.txs.filter(t => !unsure.includes(t.file)));
+    await Store.set("seenFiles", seen);
+    ui.pending = { files: files.filter(p => unsure.includes(p.name)), extra: [] };
+    files.filter(p => unsure.includes(p.name)).forEach(p => (p.seenKey = p.key));
+    runConvert();
+    $("#toast").hidden = true;
+    location.hash = "import"; render();
+    toast("Which account are these files for? Pick it, then Add.", 6000);
+    return;
+  }
+  for (const p of files) seen[p.key] = 1;
+  const n = commitImport(res.txs);
+  await Store.set("seenFiles", seen);
+  const rv = res.txs.filter(t => t.include && t.review).length;
+  toast(n ? `Imported ${n} new transaction${n > 1 ? "s" : ""} from ${h.name}${rv ? ` · ${rv} to review` : ""}` : `Checked ${fresh.length} file${fresh.length > 1 ? "s" : ""} — nothing new`, 6000);
+  render();
+}
+
+/** accounts with statements whose newest transaction is over 35 days old (ignoring ones unused for 6+ months) */
+function staleAccounts() {
+  const last = {};
+  for (const t of live()) if (t.source === "file" && t.account && t.account !== "Unassigned") last[t.account] = t.date > (last[t.account] || "") ? t.date : last[t.account];
+  const now = Date.now();
+  return Object.entries(last).map(([a, d]) => ({ a, d, age: Math.floor((now - Date.parse(d)) / 864e5) }))
+    .filter(x => x.age > 35 && x.age < 200).sort((x, y) => y.age - x.age);
+}
+
+function bannersHTML() {
+  let h = "";
+  if (canFolder && folderState === "needs-permission")
+    h += `<div class="card banner"><span>📂 Allow Pocketbook to check your statements folder for new files.</span><button class="btn small primary" data-act="folder">Check folder</button></div>`;
+  const stale = staleAccounts();
+  if (stale.length)
+    h += `<div class="card banner"><span>⏰ Time to download statements: ${stale.slice(0, 4).map(x => `<b>${esc(x.a)}</b> (last ${new Date(x.d + "T12:00").toLocaleDateString("en-CA", { month: "short", day: "numeric" })})`).join(", ")}${stale.length > 4 ? ` and ${stale.length - 4} more` : ""}.</span>${canFolder && folderState === "ok" ? `<button class="btn small" data-act="scan">Check folder</button>` : `<a class="btn small" href="#import">Import</a>`}</div>`;
+  return h;
+}
+function bindBanners(el) {
+  $$("[data-act=folder],[data-act=scan]", el).forEach(b => (b.onclick = () => scanFolder(true)));
+}
+
+// ============================================================ Apple Pay (Shortcuts)
+const UNLINKED = "Apple Pay (unlinked card)";
+function parseWalletAmount(v) {
+  let s = String(v ?? "").replace(/[^0-9.,-]/g, "");
+  if (s.includes(",") && !s.includes(".")) s = s.replace(",", ".");
+  return Math.abs(E.money(s.replace(/,/g, "")));
+}
+function walletAccount(card) {
+  const map = S.rules.wallet_cards || {};
+  if (map[card]) return map[card];
+  const accts = accountList();
+  const c = E.norm(card);
+  return accts.find(a => E.norm(a) === c) || "";
+}
+/** Turn Shortcut inbox files into transactions. Returns number added. */
+function addWalletItems(inbox) {
+  const history = E.learnHistory(live());
+  let n = 0;
+  for (const f of inbox) {
+    const id = "w" + E.hash(f.path);
+    if (S.txs[id]) continue;
+    let d;
+    try { d = JSON.parse(f.text); } catch {
+      d = Object.fromEntries(f.text.split(/\r?\n/).map(l => l.split(/:\s*/)).filter(x => x.length > 1).map(([k, ...v]) => [k.trim().toLowerCase(), v.join(":").trim()]));
+    }
+    const lower = Object.fromEntries(Object.entries(d || {}).map(([k, v]) => [k.toLowerCase(), v]));
+    const merchant = String(lower.merchant || lower.name || "Apple Pay purchase").trim();
+    const amount = parseWalletAmount(lower.amount);
+    if (!amount) continue;
+    const card = String(lower.card || lower.pass || lower["card or pass"] || "").trim();
+    const fm = f.name.match(/(\d{4})-?(\d{2})-?(\d{2})/);
+    const date = E.toISO(lower.date || "") || (fm ? `${fm[1]}-${fm[2]}-${fm[3]}` : today());
+    const account = walletAccount(card);
+    const t = E.classify("card", account || UNLINKED, { date, desc: merchant, debit: amount, credit: 0 }, S.rules, history);
+    Object.assign(t, { id, source: "wallet", card, file: "Apple Pay" + (card ? " · " + card : ""), updatedAt: Date.now() });
+    if (!account) t.review = `Apple Pay card “${card || "unknown"}” isn't linked to an account yet — set it in Settings › Apple Pay`;
+    S.txs[id] = t;
+    n++;
+  }
+  return n;
 }
 
 // =================================================================== settings
@@ -678,6 +832,44 @@ function settingsView(el) {
         <p class="muted small">The token is stored only on this device. The app itself is public; your data only ever goes to the repo you choose.</p>`}
     </section>
 
+    <details class="card" id="applePay"><summary>Apple Pay purchases (iPhone Shortcuts)</summary>
+      <p class="small">Every time you tap your phone or watch to pay, an iPhone automation sends the store and amount to Pocketbook. It shows up the next time the app syncs and is categorized like everything else. When the bank statement arrives later, it's matched to the same purchase instead of being added twice.</p>
+      ${sync ? "" : `<p class="small rv-why">This needs <b>Sync between devices</b> turned on first (above): purchases are dropped into your private repo for the app to pick up.</p>`}
+      <h3 style="margin-top:14px">Set it up once on your iPhone (iOS 17 or later)</h3>
+      <ol class="steps big small">
+        <li>Open <b>Shortcuts</b> → <b>Automation</b> tab → <b>＋</b> → <b>Wallet</b> (it may be called <i>Transaction</i>).</li>
+        <li>Under <i>When I tap</i>, choose all your cards; leave categories and merchants as <i>Any</i>. Pick <b>Run Immediately</b> → Next → <b>New Blank Automation</b>.</li>
+        <li>Add a <b>Dictionary</b> action with four <i>Text</i> items:
+          <div class="kv" style="margin:6px 0 0 4px">
+            <span class="kbd">merchant</span><span>Shortcut Input → <b>Merchant</b></span>
+            <span class="kbd">amount</span><span>Shortcut Input → <b>Amount</b></span>
+            <span class="kbd">card</span><span>Shortcut Input → <b>Card or Pass</b></span>
+            <span class="kbd">date</span><span><b>Current Date</b> → tap it → Date Format <i>Custom</i> → <span class="kbd">yyyy-MM-dd</span></span>
+          </div>
+          (Tap the variable, then choose the property, e.g. Merchant.)</li>
+        <li>Add <b>Base64 Encode</b> (input: the Dictionary). Tap the arrow and set <i>Line Breaks</i> to <b>None</b>.</li>
+        <li>Add <b>Random Number</b> between 1000 and 99999.</li>
+        <li>Add <b>Get Contents of URL</b> with the URL<br>
+          <span class="kbd">https://api.github.com/repos/${esc(sync?.repo || "yourname/finance-data")}/contents/inbox/</span><b>Current Date</b><span class="kbd">-</span><b>Random Number</b><span class="kbd">.json</span><br>
+          (insert <i>Current Date</i> with Custom format <span class="kbd">yyyyMMdd-HHmmss</span>). Then tap the arrow:
+          <ul>
+            <li>Method: <b>PUT</b></li>
+            <li>Headers: <span class="kbd">Authorization</span> = <span class="kbd">Bearer </span> followed by your GitHub token, and <span class="kbd">Accept</span> = <span class="kbd">application/vnd.github+json</span></li>
+            <li>Request Body: <b>JSON</b>, two Text fields: <span class="kbd">message</span> = <span class="kbd">apple pay</span>, and <span class="kbd">content</span> = the <b>Base64 Encoded</b> variable</li>
+          </ul></li>
+        <li>Tap Done. Make a small Apple Pay purchase, then open Pocketbook: it should appear within a few seconds of syncing.</li>
+      </ol>
+      <p class="muted small">Use the same fine-grained token as sync (only that one private repo, Contents read &amp; write). It's stored in the automation on your phone. Only tap-to-pay with Wallet triggers this — online purchases and physical cards don't.</p>
+      ${(() => {
+        const cards = [...new Set(live().filter(t => t.source === "wallet").map(t => t.card || ""))];
+        if (!cards.length) return "";
+        const map = S.rules.wallet_cards || {};
+        return `<h3 style="margin-top:14px">Which account is each Wallet card?</h3>
+          <div class="table-wrap"><table><tbody>${cards.map(c => `<tr><td>${esc(c || "(no card name)")}</td><td><select data-wcard="${esc(c)}">
+            <option value="">— choose —</option>${accts.map(a => `<option ${(map[c] || walletAccount(c)) === a ? "selected" : ""}>${esc(a)}</option>`).join("")}</select></td></tr>`).join("")}</tbody></table></div>`;
+      })()}
+    </details>
+
     <section class="card">
       <h2>Backup</h2>
       <p class="muted small">${live().length} transactions on this device. A backup file can be restored here or on another device (drop it on the Import page).</p>
@@ -695,7 +887,7 @@ function settingsView(el) {
       <div class="table-wrap"><table><tbody>${cats.map(c => `<tr><td>${esc(c.name)}</td><td class="muted small">${c.t}</td><td class="r muted small">${c.n}</td><td class="r"><button class="btn small" data-ren-cat="${esc(c.name)}" data-t="${c.t}">Rename</button></td></tr>`).join("")}</tbody></table></div>
     </details>
 
-    <details class="card"><summary>Auto-categorize rules (${mr.length} stores)</summary>
+    <details class="card" id="rulesBox"><summary>Auto-categorize rules (${mr.length} stores)</summary>
       <p class="muted small">When a statement line matches a store, it gets that category. New rules are added when you tick “Remember”. History also helps: a store you've categorized before gets the same category.</p>
       <div class="table-wrap rules-list"><table><thead><tr><th>Matches</th><th>Category</th><th></th></tr></thead><tbody>
         ${mr.map((r, i) => `<tr><td><code>${esc(r.match)}</code>${r.amount != null ? ` <span class="muted small">= $${r.amount}</span>` : ""}</td><td>${esc(r.category)}${r.sub ? ` <span class="muted small">· ${esc(r.sub)}</span>` : ""}</td><td class="r"><button class="icon-btn" data-del-rule="${i}" aria-label="Delete rule">✕</button></td></tr>`).join("")}
@@ -733,6 +925,15 @@ function settingsView(el) {
     await doSync(true);
     render();
   };
+  $$("[data-wcard]").forEach(sel => sel.onchange = () => {
+    const card = sel.dataset.wcard, acct = sel.value;
+    S.rules.wallet_cards = { ...(S.rules.wallet_cards || {}), [card]: acct };
+    let n = 0;
+    for (const t of live()) if (t.source === "wallet" && (t.card || "") === card) {
+      touch(t, { account: acct, review: /isn't linked to an account/.test(t.review) ? "" : t.review }); n++;
+    }
+    save({ rules: true }); toast(`${n} Apple Pay purchase${n === 1 ? "" : "s"} moved to ${acct}`);
+  });
   $("#dlBackup").onclick = () => download(`pocketbook-backup-${today()}.json`, JSON.stringify(S), "application/json");
   $("#dlCsv").onclick = () => {
     const head = ["Date", "Type", "Account", "To account", "Category", "Subcategory", "Name", "Note", "Amount", "Bank description"];
@@ -759,7 +960,7 @@ function settingsView(el) {
     S.rules.category_aliases = { ...(S.rules.category_aliases || {}), [old]: nu };
     save({ rules: true, categories: true }); render(); toast("Renamed");
   });
-  $$("[data-del-rule]").forEach(b => b.onclick = () => { S.rules.merchant_rules.splice(+b.dataset.delRule, 1); save({ rules: true }); settingsView(el); $$("details", el)[2].open = true; });
+  $$("[data-del-rule]").forEach(b => b.onclick = () => { S.rules.merchant_rules.splice(+b.dataset.delRule, 1); save({ rules: true }); settingsView(el); $("#rulesBox").open = true; });
   $("#saveRules").onclick = () => {
     try { S.rules = { ...DEFAULT_RULES, ...JSON.parse($("#rulesJson").value) }; save({ rules: true }); toast("Rules saved"); }
     catch (e) { toast("That's not valid JSON: " + e.message, 6000); }
@@ -800,6 +1001,7 @@ function download(name, text, type) {
   document.addEventListener("dragover", e => e.preventDefault());
   document.addEventListener("drop", e => { if (!e.target.closest("#drop")) { e.preventDefault(); handleFiles(e.dataTransfer.files); } });
   render();
-  if (settings.sync) doSync();
+  if (settings.sync) await doSync();
+  if (canFolder && (await folderHandle())) scanFolder(false);
   if ("serviceWorker" in navigator && location.protocol === "https:") navigator.serviceWorker.register("sw.js");
 })();

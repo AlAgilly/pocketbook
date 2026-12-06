@@ -91,3 +91,24 @@ export async function sync(cfg, local) {
   }
   throw new Error("Sync kept conflicting — try again.");
 }
+
+// ------------------------------------------------- Apple Pay inbox (iPhone Shortcut)
+// The Shortcut drops one small JSON file per purchase into inbox/ in the sync repo.
+export async function listInbox(cfg) {
+  const r = await ghRequest(cfg, "inbox");
+  if (r.status === 404) return [];
+  if (!r.ok) throw new Error("GitHub error " + r.status + " reading inbox");
+  const list = (await r.json()).filter(f => f.type === "file" && /\.(json|txt)$/i.test(f.name));
+  const out = [];
+  for (const f of list.slice(0, 100)) {
+    const g = await ghRequest(cfg, f.path);
+    if (!g.ok) continue;
+    const meta = await g.json();
+    out.push({ path: f.path, name: f.name, sha: meta.sha, text: unb64(meta.content || "") });
+  }
+  return out;
+}
+export async function deleteFile(cfg, path, sha) {
+  const r = await ghRequest(cfg, path, { method: "DELETE", body: JSON.stringify({ message: "Pocketbook: imported " + path, sha }) });
+  if (!r.ok && r.status !== 404) throw new Error("delete failed " + r.status);
+}

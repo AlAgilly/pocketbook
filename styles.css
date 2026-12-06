@@ -253,3 +253,7 @@ details.card[open] summary { margin-bottom: 12px; }
 code { background: var(--surface-2); padding: 1px 5px; border-radius: 5px; font-size: 12.5px; }
 ol.steps { padding-left: 20px; margin: 6px 0; } ol.steps li { margin: 4px 0; }
 .rules-list { max-height: 420px; overflow: auto; }
+.banner { display: flex; align-items: center; gap: 12px; flex-wrap: wrap; justify-content: space-between; padding: 12px 16px; margin-bottom: 12px; font-size: 14px; }
+.banner > span:first-child { flex: 1 1 260px; }
+ol.steps.big li { margin: 8px 0; }
+.kbd { font-family: ui-monospace, Consolas, monospace; background: var(--surface-2); padding: 1px 6px; border-radius: 5px; font-size: 12.5px; overflow-wrap: anywhere; }

@@ -598,7 +598,7 @@ function markExisting(txs, existing, knownIds) {
       for (const e of pool[keyFor(t)] || []) {
         if (used.has(e.id) || Math.abs(days(e.date, t.date)) > w) continue;
         used.add(e.id);
-        t.status = "exists"; t.match = `${e.date} ${e.note || ""} ${e.category || "transfer"}`.trim();
+        t.status = "exists"; t.matchId = e.id; t.match = `${e.date} ${e.note || ""} ${e.category || "transfer"}`.trim();
         break;
       }
     }
@@ -610,7 +610,7 @@ function markExisting(txs, existing, knownIds) {
     if (t.status) continue;
     const e = (loose[t.account + "|" + t.amount] || []).concat(t.toAccount ? loose[t.toAccount + "|" + t.amount] || [] : [])
       .find(e => !used.has(e.id) && Math.abs(days(e.date, t.date)) <= 3);
-    if (e) { used.add(e.id); t.status = "exists"; t.match = `${e.date} ${e.note || ""} ${e.category || "transfer"}`.trim(); }
+    if (e) { used.add(e.id); t.status = "exists"; t.matchId = e.id; t.match = `${e.date} ${e.note || ""} ${e.category || "transfer"}`.trim(); }
   }
   for (const t of txs) { t.status ||= "new"; if (t.status === "exists" || t.status === "dup") t.review = ""; }
 }
