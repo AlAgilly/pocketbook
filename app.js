@@ -174,7 +174,7 @@ function updateBadge() {
 }
 
 // ===================================================================== router
-const views = { overview, transactions, review, import: importView, settings: settingsView };
+const views = { overview, transactions, review, subs: subsView, import: importView, settings: settingsView };
 function current() { const v = location.hash.slice(1).split("?")[0]; return views[v] ? v : "overview"; }
 function render() {
   const v = current();
@@ -251,6 +251,14 @@ function overview(el) {
       </div>
       <div class="stack">
         <div class="card"><h2>Monthly spending</h2><div id="trend"></div></div>
+        ${(() => {
+          const subs = getSubs().filter(x => x.active);
+          if (!subs.length) return "";
+          const soon = subs.filter(x => x.next >= today()).sort((a, b) => a.next.localeCompare(b.next))[0];
+          return `<a class="card tile-link" href="#subs"><h2 style="margin-bottom:4px">Subscriptions</h2>
+            <div class="value num" style="font-size:22px;font-weight:650">${money(subs.reduce((a, x) => a + x.monthly, 0))}<span class="muted small" style="font-weight:400"> / month · ${subs.length} active</span></div>
+            ${soon ? `<div class="muted small" style="margin-top:4px">Next: ${esc(soon.name)} ${money(soon.amount)} on ${shortDate(soon.next)}</div>` : ""}</a>`;
+        })()}
         <div class="card"><h2>Top places</h2><div class="merchants">${topM.map(([k, v]) => `
           <div class="merchant" data-q="${esc(k)}"><span>${esc(k)} <span class="muted small">×${v.n}</span></span><span class="num">${money(v.total)}</span></div>`).join("") || `<p class="muted">Nothing yet.</p>`}</div></div>
       </div>
@@ -409,6 +417,7 @@ function openEdit(t, onDone) {
     <label class="field">Note<input type="text" name="desc" value="${esc(t.desc)}" placeholder="optional"></label>
     <div id="applyWrap" class="stack" style="gap:6px">
       ${sameMerchant.length ? `<label class="check"><input type="checkbox" name="applyAll"> Also set the category on ${sameMerchant.length} other “${esc(t.note)}” transaction${sameMerchant.length > 1 ? "s" : ""}</label>` : ""}
+      <label class="check" id="trackWrap"><input type="checkbox" name="trackSub" ${(S.rules.subs_force || []).includes(E.norm(t.note || (t.raw ? E.cleanNote(t.raw) : ""))) ? "checked" : ""}> Track as a subscription</label>
       ${t.raw ? `<label class="check"><input type="checkbox" name="remember" ${t.review ? "checked" : ""}> Remember this category for “${esc(E.cleanNote(t.raw))}” on future imports</label>` : ""}
     </div>
     <div class="dlg-foot">
@@ -435,6 +444,7 @@ function openEdit(t, onDone) {
     $("#toWrap").hidden = !tr; $("#catWrap").hidden = tr; $("#subRow").querySelector("label").hidden = tr;
     $("#acctLab").textContent = tr ? "From account" : "Account";
     $("#applyWrap").hidden = tr;
+    $("#trackWrap").hidden = type !== E.EXPENSE;
     $$("#typeSeg button").forEach(b => b.classList.toggle("on", b.dataset.v === type));
   };
   $$("#typeSeg button").forEach(b => (b.onclick = () => { type = b.dataset.v; fillCats(); applyType(); }));
@@ -460,7 +470,14 @@ function openEdit(t, onDone) {
     let extra = 0;
     if (fd.get("applyAll")) for (const x of sameMerchant) { touch(S.txs[x.id], { category: ch.category, sub: ch.sub, review: "" }); extra++; }
     if (fd.get("remember") && t.raw && type !== E.TRANSFER) rememberRule(t.raw, ch);
-    save({ rules: !!fd.get("remember") });
+    const subKey = E.norm(ch.note || (t.raw ? E.cleanNote(t.raw) : ""));
+    const forced = new Set(S.rules.subs_force || []);
+    const wasForced = forced.has(subKey);
+    if (type === E.EXPENSE && subKey && !!fd.get("trackSub") !== wasForced) {
+      if (fd.get("trackSub")) forced.add(subKey); else forced.delete(subKey);
+      S.rules.subs_force = [...forced];
+    }
+    save({ rules: !!fd.get("remember") || (!!fd.get("trackSub") !== wasForced) });
     render(); onDone?.();
     toast(isNew ? "Added" : extra ? `Saved, plus ${extra} more` : "Saved");
   };
@@ -732,6 +749,83 @@ function commitImport(txs) {
   }
   save({ categories: true });
   return n;
+}
+
+// ============================================================== subscriptions
+function getSubs() {
+  const asOf = {};
+  for (const t of live()) if (t.account && t.date > (asOf[t.account] || "")) asOf[t.account] = t.date;
+  const list = E.detectSubscriptions(live(), { force: S.rules.subs_force || [], ignore: S.rules.subs_ignore || [], today: today(), asOf });
+  const seen = {};
+  for (const x of list) seen[x.name] = (seen[x.name] || 0) + 1;
+  for (const x of list) x.display = seen[x.name] > 1 ? `${x.name} · ${money(x.amount)}` : x.name;
+  return list;
+}
+const shortDate = d => new Date(d + "T12:00").toLocaleDateString("en-CA", { month: "short", day: "numeric" });
+
+function subsView(el) {
+  const all = getSubs();
+  const active = all.filter(x => x.active);
+  const yearAgo = new Date(Date.now() - 365 * 864e5).toISOString().slice(0, 10);
+  const stopped = all.filter(x => !x.active && x.last >= yearAgo).sort((a, b) => b.last.localeCompare(a.last));
+  const monthly = active.reduce((a, x) => a + x.monthly, 0);
+  const t0 = today(), in30 = new Date(Date.now() + 30 * 864e5).toISOString().slice(0, 10);
+  const upcoming = active.filter(x => x.next >= t0 && x.next <= in30).sort((a, b) => a.next.localeCompare(b.next));
+  const late = active.filter(x => x.next < t0).sort((a, b) => a.next.localeCompare(b.next));
+  const changes = active.filter(x => x.priceChange);
+  const row = x => `
+    <div class="sub-row ${ui.openSub === x.id ? "open" : ""}" data-sid="${x.id}">
+      <div class="sub-head" role="button" tabindex="0" aria-expanded="${ui.openSub === x.id}">
+        <div class="ico">${esc(emojiOf(x.category) || "↻")}</div>
+        <div class="main"><div class="title">${esc(x.display)}</div>
+          <div class="meta">${x.label} · ${esc(bare(x.category) || "—")}${x.sub ? " · " + esc(x.sub) : ""} · ${x.active ? `next ${shortDate(x.next)}` : `last ${shortDate(x.last)}`}</div></div>
+        <div class="amt num">${money(x.amount)}<div class="muted small" style="font-weight:400">${x.freq === "monthly" ? "/ month" : `≈ ${money(x.monthly)}/mo`}</div></div>
+      </div>
+      ${ui.openSub === x.id ? `<div class="sub-body">
+        ${x.priceChange ? `<div class="rv-why">Price changed: ${money(x.priceChange.from)} → ${money(x.priceChange.to)}</div>` : ""}
+        <div class="kv small"><span class="muted">Charged</span><span>${x.charges.length} times since ${shortDate(x.charges[x.charges.length - 1].date)} ${x.charges[x.charges.length - 1].date.slice(0, 4)} · ${money(x.total)} in total</span>
+          <span class="muted">Yearly cost</span><span>${money(x.monthly * 12)}</span><span class="muted">Account</span><span>${esc(x.account || "—")}</span></div>
+        <div class="charges">${x.charges.slice(0, 12).map(c => `<div class="charge" data-tx="${c.id}"><span>${dayName(c.date)}</span><span class="num">${money(c.amount)}</span></div>`).join("")}</div>
+        <div class="row-gap"><button class="btn small" data-act="tx">See all transactions</button>
+          <button class="btn small ghost" data-act="ignore">Not a subscription</button>
+          ${x.forced ? `<button class="btn small ghost" data-act="unforce">Stop tracking</button>` : ""}</div>
+      </div>` : ""}
+    </div>`;
+  el.innerHTML = `<div class="page-head"><h1>Subscriptions</h1></div>
+    ${all.length ? `
+    <div class="tiles">
+      <div class="tile"><div class="label">Per month</div><div class="value num">${money(monthly)}</div><div class="sub">${active.length} active</div></div>
+      <div class="tile"><div class="label">Per year</div><div class="value num">${fmt0.format(monthly * 12)}</div><div class="sub">at today's prices</div></div>
+      <div class="tile"><div class="label">Next 30 days</div><div class="value num">${fmt0.format(upcoming.reduce((a, x) => a + x.amount, 0))}</div><div class="sub">${upcoming.length} charge${upcoming.length === 1 ? "" : "s"} coming</div></div>
+      <div class="tile"><div class="label">Price changes</div><div class="value num">${changes.length}</div><div class="sub">${changes.length ? esc(changes.map(x => x.name).slice(0, 2).join(", ")) : "none lately"}</div></div>
+    </div>
+    <div class="grid two">
+      <div class="card"><h2>Active</h2><div class="sub-list">${active.map(row).join("") || `<p class="muted">None right now.</p>`}</div></div>
+      <div class="stack">
+        <div class="card"><h2>Coming up</h2>
+          ${late.length ? late.map(x => `<div class="merchant" data-open="${x.id}"><span>${esc(x.display)} <span class="muted small">expected ${shortDate(x.next)}</span></span><span class="num">${money(x.amount)}</span></div>`).join("") : ""}
+          ${upcoming.map(x => `<div class="merchant" data-open="${x.id}"><span><span class="muted small num" style="display:inline-block;min-width:52px">${shortDate(x.next)}</span>${esc(x.display)}</span><span class="num">${money(x.amount)}</span></div>`).join("") || (late.length ? "" : `<p class="muted small">Nothing due in the next 30 days.</p>`)}
+          ${late.length ? `<p class="muted small">The first ${late.length === 1 ? "one is" : late.length + " are"} past the expected date — probably just not in your imported statements yet.</p>` : ""}
+        </div>
+        ${stopped.length ? `<div class="card"><h2>Stopped or cancelled?</h2><p class="muted small" style="margin-top:-6px">No charge for a while.</p><div class="sub-list">${stopped.map(row).join("")}</div></div>` : ""}
+      </div>
+    </div>
+    <p class="legend-note">Found automatically: charges from the same place, for about the same amount, at regular intervals (weekly to yearly), plus anything in a Subscription category. Missing one? Open any of its transactions and tick <b>Track as a subscription</b>.</p>`
+    : `<div class="card empty"><div class="big">↻</div><h2>No subscriptions found yet</h2><p>Once a few months of statements are imported, repeating charges show up here. You can also open a transaction and tick <b>Track as a subscription</b>.</p></div>`}`;
+  $$(".sub-row", el).forEach(r => {
+    const x = all.find(s => s.id === r.dataset.sid);
+    const head = $(".sub-head", r);
+    head.onclick = () => { ui.openSub = ui.openSub === x.id ? null : x.id; subsView(el); };
+    head.onkeydown = e => { if (e.key === "Enter") head.click(); };
+    $$(".charge", r).forEach(c => (c.onclick = () => openEdit(S.txs[c.dataset.tx])));
+    $$("[data-act]", r).forEach(b => b.onclick = () => {
+      if (b.dataset.act === "tx") { ui.filters = { q: x.name, month: "", account: "", category: "", sub: "", type: "expense" }; location.hash = "transactions"; return; }
+      if (b.dataset.act === "ignore") { S.rules.subs_ignore = [...new Set([...(S.rules.subs_ignore || []), x.id])]; }
+      if (b.dataset.act === "unforce") { S.rules.subs_force = (S.rules.subs_force || []).filter(k => k !== x.key); }
+      save({ rules: true }); subsView(el); toast(b.dataset.act === "ignore" ? `Hid ${x.name}` : "Stopped tracking");
+    });
+  });
+  $$("[data-open]", el).forEach(m => (m.onclick = () => { ui.openSub = m.dataset.open; subsView(el); $(`[data-sid="${m.dataset.open}"]`, el)?.scrollIntoView({ block: "center", behavior: "smooth" }); }));
 }
 
 // ============================================================ watched folder

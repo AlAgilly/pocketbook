@@ -635,3 +635,93 @@ export function summarize(txs, month) {
   }
   return { spent, income, net: income - spent, byCat };
 }
+
+// ------------------------------------------------------------ subscriptions
+const FREQS = [
+  { key: "weekly", label: "Weekly", lo: 5, hi: 9, perMonth: 52 / 12, days: 7 },
+  { key: "monthly", label: "Monthly", lo: 25, hi: 36, perMonth: 1, months: 1 },
+  { key: "bimonthly", label: "Every 2 months", lo: 54, hi: 70, perMonth: 1 / 2, months: 2 },
+  { key: "quarterly", label: "Quarterly", lo: 82, hi: 100, perMonth: 1 / 3, months: 3 },
+  { key: "yearly", label: "Yearly", lo: 345, hi: 385, perMonth: 1 / 12, months: 12 },
+];
+const NOT_SUBS = /^(E-TFR|TFR|INTEREST|INTEREST CHARGE|WEALTHSIMPLE CARD|ATM|CASH)$/i;
+const isSubCat = c => /subscri/i.test(c || "");
+const BILLISH = /subscri|utilit|insur|phone|internet|hydro|rent|bill|gym|fitness|membership|tuition|loan|fee/i;
+const addDays = (d, n) => { const x = new Date(d + "T12:00"); x.setDate(x.getDate() + n); return x.toISOString().slice(0, 10); };
+const addMonths = (d, n) => {
+  const x = new Date(d + "T12:00"), day = x.getDate();
+  x.setDate(1); x.setMonth(x.getMonth() + n);
+  x.setDate(Math.min(day, new Date(x.getFullYear(), x.getMonth() + 1, 0).getDate()));
+  return x.toISOString().slice(0, 10);
+};
+const median = a => { const s = [...a].sort((x, y) => x - y); return s.length ? (s.length % 2 ? s[(s.length - 1) / 2] : (s[s.length / 2 - 1] + s[s.length / 2]) / 2) : 0; };
+
+/**
+ * Finds recurring charges. opts: {force: [merchant keys], ignore: [sub ids], today: 'YYYY-MM-DD'}
+ * Returns [{id, name, key, category, sub, freq, label, amount, monthly, last, next, active, charges, priceChange}]
+ */
+export function detectSubscriptions(txs, opts = {}) {
+  const force = new Set(opts.force || []), ignore = new Set(opts.ignore || []);
+  const today = opts.today || new Date().toISOString().slice(0, 10);
+  const groups = {};
+  for (const t of txs) {
+    if (t.deleted || t.type !== EXPENSE || !t.amount) continue;
+    const name = t.note || (t.raw ? cleanNote(t.raw) : "");
+    if (!name) continue;
+    const key = norm(name);
+    if (NOT_SUBS.test(name.trim()) && !force.has(key)) continue;
+    (groups[key] ||= { name, list: [] }).list.push(t);
+  }
+  const out = [];
+  for (const [key, g] of Object.entries(groups)) {
+    const forced = force.has(key);
+    // split one store into price clusters (e.g. two different Google plans)
+    const clusters = [];
+    for (const t of [...g.list].sort((a, b) => a.date.localeCompare(b.date))) {
+      const c = clusters.find(c => Math.abs(t.amount - c.ref) / c.ref <= 0.2);
+      if (c) { c.list.push(t); c.ref = t.amount; } else clusters.push({ ref: t.amount, list: [t] });
+    }
+    for (const c of clusters) {
+      const list = c.list;
+      const subCat = list.some(t => isSubCat(t.category));
+      const billish = subCat || forced || list.some(t => BILLISH.test((t.category || "") + " " + (t.sub || "")));
+      // everyday shopping that happens to repeat must look really regular: near-identical amounts, more charges
+      if (!billish) {
+        const amts = list.map(t => t.amount), md = median(amts);
+        if (amts.some(a => Math.abs(a - md) > md * 0.06)) continue;
+      }
+      if (list.length < 2 || (list.length < 3 && !subCat && !forced)) continue;
+      const dates = [...new Set(list.map(t => t.date))];
+      if (dates.length < 2) continue;
+      const gaps = dates.slice(1).map((d, i) => days(d, dates[i]));
+      const m = median(gaps);
+      let f = FREQS.find(f => m >= f.lo && m <= f.hi);
+      const regular = f && gaps.filter(x => x >= f.lo * 0.8 && x <= f.hi * 1.25).length >= Math.max(1, Math.ceil(gaps.length * 0.6));
+      if (!regular) {
+        if (!(forced || subCat)) continue;
+        f = FREQS.reduce((best, x) => Math.abs((x.lo + x.hi) / 2 - m) < Math.abs((best.lo + best.hi) / 2 - m) ? x : best, FREQS[1]);
+      }
+      if (f.key === "weekly" && !forced && !subCat && list.length < 6) continue;
+      if (!billish && f.key !== "monthly" && list.length < 4) continue;
+      if (f.key === "yearly" && !forced && !subCat && list.length < 2) continue;
+      const last = list[list.length - 1];
+      const next = f.days ? addDays(last.date, f.days) : addMonths(last.date, f.months);
+      const period = f.days || f.months * 30.4;
+      // judge "still active" against how far that account's statements go, not today's date
+      const asOf = (opts.asOf && opts.asOf[last.account]) || today;
+      const overdue = days(asOf > last.date ? asOf : last.date, last.date);
+      const prev = list.length > 1 ? list[list.length - 2] : null;
+      const id = "s" + hash(key + "|" + list[0].id);
+      if (ignore.has(id)) continue;
+      out.push({
+        id, key, name: g.name, category: last.category, sub: last.sub, account: last.account,
+        freq: f.key, label: f.label, amount: last.amount, monthly: last.amount * f.perMonth,
+        last: last.date, next, active: overdue <= period * 1.6 + 5, forced,
+        charges: list.slice().reverse(),
+        priceChange: prev && Math.abs(last.amount - prev.amount) > Math.max(0.02, prev.amount * 0.01) ? { from: prev.amount, to: last.amount } : null,
+        total: list.reduce((a, t) => a + t.amount, 0),
+      });
+    }
+  }
+  return out.sort((a, b) => b.monthly - a.monthly);
+}

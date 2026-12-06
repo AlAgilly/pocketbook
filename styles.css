@@ -269,3 +269,21 @@ ol.steps.big li { margin: 8px 0; }
 .chip { border: 1px solid var(--line); background: var(--surface-2); border-radius: 99px; padding: 3px 10px; font-size: 12.5px; cursor: pointer; }
 .chip:hover { border-color: var(--text-3); }
 .chip.add { background: none; color: var(--accent); border-style: dashed; }
+
+.nav .short { display: none; }
+@media (max-width: 760px) { .nav .long { display: none; } .nav .short { display: inline; } }
+a.tile-link { display: block; text-decoration: none; color: inherit; }
+a.tile-link:hover { border-color: var(--accent); }
+.sub-list { display: grid; gap: 6px; }
+.sub-row { border: 1px solid var(--line); border-radius: 12px; background: var(--surface); }
+.sub-row.open { background: var(--surface-2); }
+.sub-head { display: grid; grid-template-columns: 36px 1fr auto; gap: 12px; align-items: center; padding: 10px 12px; cursor: pointer; }
+.sub-head .ico { width: 36px; height: 36px; border-radius: 10px; background: var(--surface-2); display: grid; place-items: center; font-size: 18px; }
+.sub-row.open .sub-head .ico { background: var(--surface); }
+.sub-head .main { min-width: 0; }
+.sub-head .title { font-weight: 550; white-space: nowrap; overflow: hidden; text-overflow: ellipsis; }
+.sub-head .meta { font-size: 12.5px; color: var(--text-2); white-space: nowrap; overflow: hidden; text-overflow: ellipsis; }
+.sub-body { padding: 0 14px 14px; display: grid; gap: 10px; }
+.charges { display: grid; gap: 1px; max-height: 220px; overflow: auto; border-radius: 10px; border: 1px solid var(--line); }
+.charge { display: flex; justify-content: space-between; padding: 6px 10px; font-size: 13px; background: var(--surface); cursor: pointer; }
+.charge:hover { color: var(--accent); }
