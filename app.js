@@ -1,0 +1,805 @@
+import * as E from "./engine.js";
+import * as Store from "./store.js";
+
+// ======================================================================= state
+const DEFAULT_CATEGORIES = {
+  expense: [
+    ["🍜 Food", ["Groceries", "Eating out", "Coffee", "Delivery"]],
+    ["🚖 Transport", ["Gas", "Public transit", "Taxi", "Parking", "Maintenance", "Insurance"]],
+    ["🏠 Housing", ["Rent", "Furniture", "Supplies"]],
+    ["Utilities", ["Phone", "Internet", "Hydro"]],
+    ["🔂 Subscription", []],
+    ["💄 Shopping", ["Clothes", "Electronics", "Personal care"]],
+    ["🧘🏼 Health", ["Pharmacy", "Dentist", "Gym"]],
+    ["🖼️ Culture", ["Movies", "Events", "Games"]],
+    ["✈️ Travel", []],
+    ["📙 Education", ["Tuition", "Books"]],
+    ["🎁 Gift", []],
+    ["🫶 Family", []],
+    ["⚖️ Government", ["Tax"]],
+    ["Bank", ["Fees", "Interest"]],
+    ["Other", []],
+  ],
+  income: [
+    ["💰 Salary", []], ["⚖️ Government", []], ["Bank", ["Interest", "Dividends"]], ["🎁 Gift", []], ["🫶 Family", []], ["Other", []],
+  ],
+};
+const DEFAULT_RULES = {
+  accounts: {}, account_aliases: {}, category_aliases: {}, people_accounts: {}, transfer_rules: [],
+  merchant_rules: [], bank_rules: [], card_payments: [{ match: "PAYMENT - THANK YOU|^PAYMENT", from: "", note: "Card payment" }],
+  wealthsimple: { salary_min: 100 }, pcf_account: "PC Financial",
+};
+const blankState = () => ({
+  txs: {}, rules: structuredClone(DEFAULT_RULES), rulesAt: 0,
+  categories: Object.fromEntries(Object.entries(DEFAULT_CATEGORIES).map(([k, v]) => [k, v.map(([name, subs]) => ({ name, subs }))])), categoriesAt: 0,
+});
+
+let S = blankState();
+let settings = { sync: null, lastSync: 0 };
+let ui = { month: null, filters: { q: "", month: "", account: "", category: "", type: "" }, limit: 150, pending: null, importTab: "new" };
+
+const $ = (sel, el = document) => el.querySelector(sel);
+const $$ = (sel, el = document) => [...el.querySelectorAll(sel)];
+const esc = s => String(s ?? "").replace(/[&<>"']/g, c => ({ "&": "&amp;", "<": "&lt;", ">": "&gt;", '"': "&quot;", "'": "&#39;" })[c]);
+const fmt = new Intl.NumberFormat("en-CA", { style: "currency", currency: "CAD" });
+const fmt0 = new Intl.NumberFormat("en-CA", { style: "currency", currency: "CAD", maximumFractionDigits: 0 });
+const money = v => fmt.format(v);
+const live = () => Object.values(S.txs).filter(t => !t.deleted);
+const monthName = (m, short) => new Date(m + "-15T12:00").toLocaleDateString("en-CA", { month: short ? "short" : "long", year: "numeric" });
+const dayName = d => new Date(d + "T12:00").toLocaleDateString("en-CA", { weekday: "short", month: "short", day: "numeric", year: "numeric" });
+const emojiOf = name => (String(name).match(/^\p{Extended_Pictographic}(‍\p{Extended_Pictographic}|️|\p{Emoji_Modifier})*/u) || [""])[0];
+const bare = name => String(name).replace(/^\p{Extended_Pictographic}(‍\p{Extended_Pictographic}|️|\p{Emoji_Modifier})*\s*/u, "");
+const uid = () => "u" + Date.now().toString(36) + Math.random().toString(36).slice(2, 7);
+const today = () => { const d = new Date(); return `${d.getFullYear()}-${String(d.getMonth() + 1).padStart(2, "0")}-${String(d.getDate()).padStart(2, "0")}`; };
+
+function toast(msg, ms = 3200) {
+  const t = $("#toast"); t.textContent = msg; t.hidden = false;
+  clearTimeout(toast.t); toast.t = setTimeout(() => (t.hidden = true), ms);
+}
+
+let saveTimer, syncTimer;
+function save({ rules, categories } = {}) {
+  if (rules) S.rulesAt = Date.now();
+  if (categories) S.categoriesAt = Date.now();
+  clearTimeout(saveTimer);
+  saveTimer = setTimeout(() => Store.set("state", S), 150);
+  if (settings.sync) { clearTimeout(syncTimer); syncTimer = setTimeout(doSync, 4000); }
+  updateBadge();
+}
+function touch(t, changes) { Object.assign(t, changes, { updatedAt: Date.now() }); S.txs[t.id] = t; }
+
+async function doSync(manual) {
+  if (!settings.sync) return;
+  const st = $("#syncStatus");
+  st.textContent = "Syncing…";
+  try {
+    S = await Store.sync(settings.sync, S);
+    await Store.set("state", S);
+    settings.lastSync = Date.now(); await Store.set("settings", settings);
+    st.textContent = "Synced " + new Date().toLocaleTimeString([], { hour: "numeric", minute: "2-digit" });
+    if (manual) toast("Synced with GitHub");
+    render();
+  } catch (e) {
+    st.textContent = "Sync failed";
+    if (manual) toast(e.message, 6000); else console.warn(e);
+  }
+}
+
+// ===================================================================== helpers
+function categoryList(type) {
+  const t = type === E.INCOME ? "income" : "expense";
+  const out = new Map();
+  for (const c of S.categories[t] || []) out.set(c.name, new Set(c.subs));
+  const counts = {};
+  for (const x of live()) if (x.type === type && x.category) {
+    counts[x.category] = (counts[x.category] || 0) + 1;
+    if (!out.has(x.category)) out.set(x.category, new Set());
+    if (x.sub) out.get(x.category).add(x.sub);
+  }
+  return [...out.entries()].map(([name, subs]) => ({ name, subs: [...subs].sort(), n: counts[name] || 0 }))
+    .sort((a, b) => (a.name === "Other") - (b.name === "Other") || bare(a.name).localeCompare(bare(b.name)));
+}
+function accountList() {
+  const set = new Set();
+  for (const t of live()) { if (t.account) set.add(t.account); if (t.toAccount) set.add(t.toAccount); }
+  for (const v of Object.values(S.rules.accounts || {})) set.add(v);
+  return [...set].filter(Boolean).sort();
+}
+function catOptions(type, selected) {
+  const list = categoryList(type);
+  if (selected && !list.some(c => c.name === selected)) list.push({ name: selected, subs: [] });
+  return list.map(c => `<option ${c.name === selected ? "selected" : ""}>${esc(c.name)}</option>`).join("") + `<option value="__new">＋ New category…</option>`;
+}
+function onCatSelect(sel, type) {
+  if (sel.value !== "__new") return;
+  const name = prompt("New category name (you can start it with an emoji):");
+  if (!name?.trim()) { sel.selectedIndex = 0; return; }
+  const key = type === E.INCOME ? "income" : "expense";
+  if (!S.categories[key].some(c => c.name === name.trim())) { S.categories[key].push({ name: name.trim(), subs: [] }); save({ categories: true }); }
+  sel.insertAdjacentHTML("afterbegin", `<option>${esc(name.trim())}</option>`);
+  sel.value = name.trim();
+}
+function months() {
+  const set = new Set(live().map(t => t.date.slice(0, 7)));
+  return [...set].sort().reverse();
+}
+function txIcon(t) {
+  if (t.type === E.TRANSFER) return "⇄";
+  return emojiOf(t.category) || (t.type === E.INCOME ? "＋" : (t.category || "?").slice(0, 1).toUpperCase());
+}
+function txTitle(t) { return t.note || (t.raw ? E.cleanNote(t.raw) : "") || (t.type === E.TRANSFER ? "Transfer" : bare(t.category) || "—"); }
+function txMeta(t) {
+  if (t.type === E.TRANSFER) return `${t.account || "?"} → ${t.toAccount || "?"}`;
+  return [bare(t.category) + (t.sub ? " · " + t.sub : ""), t.account].filter(Boolean).join(" · ");
+}
+function amtHTML(t) {
+  const cls = t.type === E.INCOME ? "in" : t.type === E.TRANSFER ? "tr" : "";
+  const sign = t.type === E.INCOME ? "+" : t.type === E.TRANSFER ? "" : "−";
+  return `<div class="amt num ${cls}">${sign}${money(t.amount)}</div>`;
+}
+function escapeRe(s) { return s.replace(/[.*+?^${}()|[\]\\]/g, "\\$&"); }
+
+function updateBadge() {
+  const n = live().filter(t => t.review).length;
+  const b = $("#reviewBadge"); b.hidden = !n; b.textContent = n > 99 ? "99+" : n;
+}
+
+// ===================================================================== router
+const views = { overview, transactions, review, import: importView, settings: settingsView };
+function current() { const v = location.hash.slice(1).split("?")[0]; return views[v] ? v : "overview"; }
+function render() {
+  const v = current();
+  $$(".nav a").forEach(a => a.classList.toggle("active", a.dataset.view === v));
+  hideTip();
+  views[v]($("#main"));
+  updateBadge();
+}
+window.addEventListener("hashchange", () => { render(); $("#main").focus({ preventScroll: true }); window.scrollTo(0, 0); });
+
+// =================================================================== overview
+function overview(el) {
+  const all = live();
+  if (!all.length) {
+    el.innerHTML = `<div class="page-head"><h1>Overview</h1></div>
+      <div class="card empty"><div class="big">📥</div><h2>No transactions yet</h2>
+      <p>Import your bank statements (CSV or PDF) or a Money Manager export to get started.</p>
+      <a class="btn primary" href="#import">Import statements</a></div>`;
+    return;
+  }
+  const ms = months();
+  if (!ui.month || !ms.includes(ui.month)) ui.month = ms[0];
+  const m = ui.month;
+  const sum = E.summarize(all, m);
+  // 12-month window ending at the selected month
+  const end = new Date(m + "-15T12:00");
+  const series = [];
+  for (let i = 11; i >= 0; i--) {
+    const d = new Date(end); d.setMonth(d.getMonth() - i);
+    const k = `${d.getFullYear()}-${String(d.getMonth() + 1).padStart(2, "0")}`;
+    const s = E.summarize(all, k);
+    series.push({ k, spent: s.spent, income: s.income });
+  }
+  const prior = series.slice(0, 11).filter(x => x.spent > 0);
+  const avg = prior.length ? prior.reduce((a, x) => a + x.spent, 0) / prior.length : 0;
+  const reviewN = all.filter(t => t.review).length;
+  const cats = Object.entries(sum.byCat).sort((a, b) => b[1].total - a[1].total);
+  const maxCat = cats.length ? cats[0][1].total : 1;
+  const merchants = {};
+  for (const t of all) if (t.type === E.EXPENSE && t.date.startsWith(m)) { const k = txTitle(t); (merchants[k] ||= { total: 0, n: 0 }); merchants[k].total += t.amount; merchants[k].n++; }
+  const topM = Object.entries(merchants).sort((a, b) => b[1].total - a[1].total).slice(0, 8);
+  const idx = ms.indexOf(m);
+
+  el.innerHTML = `
+    <div class="page-head"><h1>Overview</h1><div class="spacer"></div>
+      <div class="month-pick"><button class="icon-btn" id="mPrev" aria-label="Previous month" ${idx >= ms.length - 1 ? "disabled" : ""}>‹</button>
+      <span>${monthName(m)}</span><button class="icon-btn" id="mNext" aria-label="Next month" ${idx <= 0 ? "disabled" : ""}>›</button></div></div>
+    <div class="tiles">
+      <div class="tile"><div class="label">Spent</div><div class="value num">${fmt0.format(sum.spent)}</div>
+        <div class="sub">${avg ? (sum.spent > avg ? "▲ " : "▼ ") + fmt0.format(Math.abs(sum.spent - avg)) + " vs 11-mo avg" : "&nbsp;"}</div></div>
+      <div class="tile"><div class="label">Income</div><div class="value num">${fmt0.format(sum.income)}</div><div class="sub">&nbsp;</div></div>
+      <div class="tile"><div class="label">Net</div><div class="value num">${sum.net < 0 ? "−" : ""}${fmt0.format(Math.abs(sum.net))}</div><div class="sub">${sum.income && sum.net >= 0 ? Math.round((sum.net / sum.income) * 100) + "% of income kept" : sum.net < 0 ? "spent more than came in" : "&nbsp;"}</div></div>
+      <a class="tile" href="#review"><div class="label">To review</div><div class="value num">${reviewN}</div><div class="sub">${reviewN ? "tap to sort them out" : "all caught up ✓"}</div></a>
+    </div>
+    <div class="grid two">
+      <div class="card"><h2>Spending by category</h2>
+        ${cats.length ? `<div class="hbar-list">${cats.map(([c, v]) => `
+          <div class="hbar" data-cat="${esc(c)}" data-tip="${esc(`<b>${esc(c)}</b><div class=row><span>Spent</span><span>${money(v.total)}</span></div><div class=row><span>Share</span><span>${Math.round((v.total / sum.spent) * 100)}%</span></div><div class=row><span>Transactions</span><span>${v.n}</span></div>`)}">
+            <div class="lab">${esc(c)}</div><div class="track"><div class="fill" style="width:${(v.total / maxCat) * 100}%"></div></div>
+            <div class="val">${fmt0.format(v.total)}</div></div>`).join("")}</div>
+          <div class="legend-note">Click a category to see its transactions. Transfers between your own accounts aren't counted.</div>`
+        : `<p class="muted">No spending this month.</p>`}
+      </div>
+      <div class="stack">
+        <div class="card"><h2>Monthly spending</h2><div id="trend"></div></div>
+        <div class="card"><h2>Top places</h2><div class="merchants">${topM.map(([k, v]) => `
+          <div class="merchant" data-q="${esc(k)}"><span>${esc(k)} <span class="muted small">×${v.n}</span></span><span class="num">${money(v.total)}</span></div>`).join("") || `<p class="muted">Nothing yet.</p>`}</div></div>
+      </div>
+    </div>`;
+
+  $("#mPrev").onclick = () => { ui.month = ms[idx + 1]; render(); };
+  $("#mNext").onclick = () => { ui.month = ms[idx - 1]; render(); };
+  $$(".hbar", el).forEach(h => {
+    h.onclick = () => { ui.filters = { q: "", month: m, account: "", category: h.dataset.cat, type: "expense" }; location.hash = "transactions"; };
+    bindTip(h, h.dataset.tip);
+  });
+  $$(".merchant", el).forEach(h => (h.onclick = () => { ui.filters = { q: h.dataset.q, month: m, account: "", category: "", type: "" }; location.hash = "transactions"; }));
+  drawTrend($("#trend"), series, m);
+}
+
+function drawTrend(el, series, sel) {
+  const W = 380, H = 180, pl = 40, pr = 6, pt = 10, pb = 24;
+  const max = Math.max(...series.map(s => s.spent), 1);
+  const step = niceStep(max / 3);
+  const top = Math.ceil(max / step) * step;
+  const bw = (W - pl - pr) / series.length;
+  const y = v => pt + (H - pt - pb) * (1 - v / top);
+  let g = "";
+  for (let v = 0; v <= top + 0.01; v += step)
+    g += `<line class="gridline" x1="${pl}" x2="${W - pr}" y1="${y(v)}" y2="${y(v)}"/><text class="axis-label" x="${pl - 6}" y="${y(v) + 4}" text-anchor="end">${v >= 1000 ? (v / 1000).toFixed(v % 1000 ? 1 : 0) + "k" : v}</text>`;
+  const bars = series.map((s, i) => {
+    const x = pl + i * bw + bw * 0.18, w = bw * 0.64, h = Math.max(0, y(0) - y(s.spent));
+    const r = Math.min(4, w / 2, h);
+    const path = h > 0 ? `M${x},${y(0)} V${y(0) - h + r} q0,-${r} ${r},-${r} H${x + w - r} q${r},0 ${r},${r} V${y(0)} Z` : "";
+    const lab = new Date(s.k + "-15T12:00").toLocaleDateString("en-CA", { month: "narrow" });
+    return `<g data-i="${i}"><rect class="hit" x="${pl + i * bw}" y="${pt}" width="${bw}" height="${H - pt}"/>
+      <path class="bar ${s.k === sel ? "sel" : ""}" d="${path}"/>
+      <text class="axis-label" x="${x + w / 2}" y="${H - 6}" text-anchor="middle" ${s.k === sel ? 'style="fill:var(--text);font-weight:600"' : ""}>${lab}</text></g>`;
+  }).join("");
+  el.innerHTML = `<svg class="chart" viewBox="0 0 ${W} ${H}" role="img" aria-label="Spending per month, last 12 months">${g}${bars}</svg>
+    <div class="legend-note">Last 12 months. Darker bar = selected month. Click a bar to jump to it.</div>`;
+  $$("g[data-i]", el).forEach(n => {
+    const s = series[+n.dataset.i];
+    bindTip(n, `<b>${monthName(s.k)}</b><div class=row><span>Spent</span><span>${money(s.spent)}</span></div><div class=row><span>Income</span><span>${money(s.income)}</span></div><div class=row><span>Net</span><span>${money(s.income - s.spent)}</span></div>`);
+    n.onclick = () => { if (months().includes(s.k)) { ui.month = s.k; render(); } };
+  });
+}
+function niceStep(x) { const p = Math.pow(10, Math.floor(Math.log10(x || 1))); const n = x / p; return (n <= 1 ? 1 : n <= 2 ? 2 : n <= 5 ? 5 : 10) * p; }
+
+function bindTip(node, html) {
+  const tip = $("#tip");
+  const show = e => {
+    tip.innerHTML = html; tip.hidden = false;
+    const pt = e.touches ? e.touches[0] : e;
+    const r = tip.getBoundingClientRect();
+    let x = pt.clientX + 14, y = pt.clientY + 14;
+    if (x + r.width > innerWidth - 8) x = pt.clientX - r.width - 14;
+    if (y + r.height > innerHeight - 8) y = pt.clientY - r.height - 14;
+    tip.style.left = x + "px"; tip.style.top = y + "px";
+  };
+  node.addEventListener("pointermove", show);
+  node.addEventListener("pointerleave", hideTip);
+}
+function hideTip() { const t = $("#tip"); if (t) t.hidden = true; }
+
+// =============================================================== transactions
+function filtered() {
+  const f = ui.filters, q = norm(f.q);
+  return live().filter(t =>
+    (!f.month || t.date.startsWith(f.month)) &&
+    (!f.account || t.account === f.account || t.toAccount === f.account) &&
+    (!f.category || t.category === f.category) &&
+    (!f.type || t.type === f.type) &&
+    (!q || norm([t.note, t.raw, t.desc, t.category, t.sub, t.account, t.toAccount, t.amount.toFixed(2)].join(" ")).includes(q))
+  ).sort((a, b) => b.date.localeCompare(a.date) || (b.updatedAt || 0) - (a.updatedAt || 0));
+}
+const norm = E.norm;
+
+function transactions(el) {
+  const f = ui.filters;
+  const allCats = [...new Set([...categoryList(E.EXPENSE), ...categoryList(E.INCOME)].map(c => c.name))].sort((a, b) => bare(a).localeCompare(bare(b)));
+  el.innerHTML = `
+    <div class="page-head"><h1>Activity</h1><div class="spacer"></div><button class="btn primary" id="addTx">＋ Add</button></div>
+    <div class="filters">
+      <input type="search" id="fq" placeholder="Search store, note, amount…" value="${esc(f.q)}" aria-label="Search">
+      <select id="fm" aria-label="Month"><option value="">All months</option>${months().map(m => `<option value="${m}" ${m === f.month ? "selected" : ""}>${monthName(m)}</option>`).join("")}</select>
+      <select id="fa" aria-label="Account"><option value="">All accounts</option>${accountList().map(a => `<option ${a === f.account ? "selected" : ""}>${esc(a)}</option>`).join("")}</select>
+      <select id="fc" aria-label="Category"><option value="">All categories</option>${allCats.map(c => `<option ${c === f.category ? "selected" : ""}>${esc(c)}</option>`).join("")}</select>
+      <select id="ft" aria-label="Type"><option value="">All types</option>${[["expense", "Spending"], ["income", "Income"], ["transfer", "Transfers"]].map(([v, l]) => `<option value="${v}" ${v === f.type ? "selected" : ""}>${l}</option>`).join("")}</select>
+    </div>
+    <div id="txSummary" class="muted small" style="margin:-6px 4px 4px"></div>
+    <div id="txList"></div>`;
+  const upd = () => { ui.limit = 150; drawList(); };
+  $("#fq").oninput = e => { f.q = e.target.value; upd(); };
+  for (const [id, k] of [["fm", "month"], ["fa", "account"], ["fc", "category"], ["ft", "type"]]) $("#" + id).onchange = e => { f[k] = e.target.value; upd(); };
+  $("#addTx").onclick = () => openEdit(null);
+  drawList();
+}
+
+function drawList() {
+  const list = filtered();
+  const spent = list.filter(t => t.type === E.EXPENSE).reduce((a, t) => a + t.amount, 0);
+  const inc = list.filter(t => t.type === E.INCOME).reduce((a, t) => a + t.amount, 0);
+  $("#txSummary").textContent = `${list.length} transactions · spent ${money(spent)} · income ${money(inc)}`;
+  const shown = list.slice(0, ui.limit);
+  const byDay = {};
+  for (const t of shown) (byDay[t.date] ||= []).push(t);
+  $("#txList").innerHTML = shown.length ? Object.entries(byDay).map(([d, ts]) => `
+    <div class="tx-day"><div class="tx-day-head"><span>${dayName(d)}</span></div>
+      ${ts.map(t => `<div class="tx" data-id="${t.id}" tabindex="0" role="button">
+        <div class="ico">${esc(txIcon(t))}</div>
+        <div class="main"><div class="title">${t.review ? '<span class="flag" title="Needs review"></span>' : ""}${esc(txTitle(t))}</div><div class="meta">${esc(txMeta(t))}</div></div>
+        ${amtHTML(t)}</div>`).join("")}</div>`).join("")
+    + (list.length > shown.length ? `<div style="text-align:center;margin-top:16px"><button class="btn" id="more">Show more (${list.length - shown.length} left)</button></div>` : "")
+    : `<div class="card empty"><div class="big">🔍</div><p>No transactions match.</p></div>`;
+  $$(".tx", $("#txList")).forEach(n => { n.onclick = () => openEdit(S.txs[n.dataset.id]); n.onkeydown = e => { if (e.key === "Enter") n.click(); }; });
+  const more = $("#more"); if (more) more.onclick = () => { ui.limit += 300; drawList(); };
+}
+
+// ================================================================ edit dialog
+function openEdit(t, onDone) {
+  const isNew = !t;
+  t = t ? { ...t } : { id: uid(), date: today(), account: accountList()[0] || "", amount: 0, type: E.EXPENSE, category: "", sub: "", note: "", desc: "", raw: "", source: "manual" };
+  const dlg = $("#editDlg");
+  const accts = accountList();
+  const sameMerchant = t.note ? live().filter(x => x.id !== t.id && x.note === t.note && x.type === t.type) : [];
+  dlg.innerHTML = `<form class="dlg" method="dialog">
+    <div class="dlg-head"><h2 style="margin:0">${isNew ? "Add transaction" : "Edit transaction"}</h2><button class="icon-btn" value="cancel" formnovalidate aria-label="Close">✕</button></div>
+    ${t.raw ? `<div class="rv-raw">${esc(t.raw)}${t.file ? `<br><span class="small">from ${esc(t.file)}</span>` : ""}</div>` : ""}
+    ${t.review ? `<div class="rv-why">${esc(t.review)}</div>` : ""}
+    <div class="seg" id="typeSeg">${[["expense", "Spending"], ["income", "Income"], ["transfer", "Transfer"]].map(([v, l]) => `<button type="button" data-v="${v}" class="${t.type === v ? "on" : ""}">${l}</button>`).join("")}</div>
+    <div class="two">
+      <label class="field">Amount<input type="number" step="0.01" min="0" name="amount" value="${t.amount || ""}" required inputmode="decimal"></label>
+      <label class="field">Date<input type="date" name="date" value="${t.date}" required></label>
+    </div>
+    <div class="two">
+      <label class="field"><span id="acctLab">Account</span><input type="text" name="account" list="acctList" value="${esc(t.account)}"></label>
+      <label class="field" id="toWrap">To account<input type="text" name="toAccount" list="acctList" value="${esc(t.toAccount || "")}"></label>
+      <label class="field" id="catWrap">Category<select name="category"></select></label>
+    </div>
+    <datalist id="acctList">${accts.map(a => `<option value="${esc(a)}">`).join("")}</datalist>
+    <div class="two" id="subRow">
+      <label class="field">Subcategory<input type="text" name="sub" list="subList" value="${esc(t.sub)}"></label>
+      <label class="field">Name / store<input type="text" name="note" value="${esc(t.note)}"></label>
+    </div>
+    <datalist id="subList"></datalist>
+    <label class="field">Note<input type="text" name="desc" value="${esc(t.desc)}" placeholder="optional"></label>
+    <div id="applyWrap" class="stack" style="gap:6px">
+      ${sameMerchant.length ? `<label class="check"><input type="checkbox" name="applyAll"> Also set the category on ${sameMerchant.length} other “${esc(t.note)}” transaction${sameMerchant.length > 1 ? "s" : ""}</label>` : ""}
+      ${t.raw ? `<label class="check"><input type="checkbox" name="remember" ${t.review ? "checked" : ""}> Remember this category for “${esc(E.cleanNote(t.raw))}” on future imports</label>` : ""}
+    </div>
+    <div class="dlg-foot">
+      ${isNew ? "" : `<button type="button" class="btn danger left" id="delTx">Delete</button>`}
+      <button class="btn" value="cancel" formnovalidate>Cancel</button>
+      <button class="btn primary" value="save" id="saveTx">${t.review ? "Save & mark reviewed" : "Save"}</button>
+    </div></form>`;
+  const form = $("form", dlg);
+  let type = t.type;
+  const fillCats = () => {
+    const sel = form.category;
+    sel.innerHTML = catOptions(type, t.type === type ? t.category : "");
+    if (!t.category || t.type !== type) sel.value = categoryList(type)[0]?.name || "";
+    fillSubs();
+  };
+  const fillSubs = () => {
+    const c = categoryList(type).find(c => c.name === form.category.value);
+    $("#subList").innerHTML = (c?.subs || []).map(s => `<option value="${esc(s)}">`).join("");
+  };
+  const applyType = () => {
+    const tr = type === E.TRANSFER;
+    $("#toWrap").hidden = !tr; $("#catWrap").hidden = tr; $("#subRow").querySelector("label").hidden = tr;
+    $("#acctLab").textContent = tr ? "From account" : "Account";
+    $("#applyWrap").hidden = tr;
+    $$("#typeSeg button").forEach(b => b.classList.toggle("on", b.dataset.v === type));
+  };
+  $$("#typeSeg button").forEach(b => (b.onclick = () => { type = b.dataset.v; fillCats(); applyType(); }));
+  form.category.onchange = () => { onCatSelect(form.category, type); fillSubs(); };
+  fillCats(); applyType();
+  if ($("#delTx")) $("#delTx").onclick = () => {
+    if (!confirm("Delete this transaction?")) return;
+    touch(S.txs[t.id], { deleted: true }); save(); dlg.close(); render(); toast("Deleted");
+  };
+  form.onsubmit = e => {
+    if (e.submitter?.value !== "save") return;
+    const fd = new FormData(form);
+    const amt = Math.abs(parseFloat(fd.get("amount")));
+    if (!amt) { e.preventDefault(); form.amount.focus(); return; }
+    const ch = {
+      type, amount: Math.round(amt * 100) / 100, date: fd.get("date"), account: fd.get("account").trim(),
+      toAccount: type === E.TRANSFER ? fd.get("toAccount").trim() : "",
+      category: type === E.TRANSFER ? "" : fd.get("category"), sub: type === E.TRANSFER ? "" : (fd.get("sub") || "").trim(),
+      note: fd.get("note").trim(), desc: fd.get("desc").trim(), review: "",
+    };
+    const base = isNew ? t : S.txs[t.id];
+    touch(base, ch);
+    let extra = 0;
+    if (fd.get("applyAll")) for (const x of sameMerchant) { touch(S.txs[x.id], { category: ch.category, sub: ch.sub, review: "" }); extra++; }
+    if (fd.get("remember") && t.raw && type !== E.TRANSFER) rememberRule(t.raw, ch);
+    save({ rules: !!fd.get("remember") });
+    render(); onDone?.();
+    toast(isNew ? "Added" : extra ? `Saved, plus ${extra} more` : "Saved");
+  };
+  dlg.showModal();
+  if (isNew) form.amount.focus();
+}
+
+function rememberRule(raw, ch) {
+  const note = E.cleanNote(raw);
+  const match = escapeRe(note);
+  const r = S.rules;
+  if (ch.type === E.INCOME) {
+    r.bank_rules = (r.bank_rules || []).filter(x => x.match !== match);
+    r.bank_rules.unshift({ match, type: "income", note: ch.note || note, category: ch.category, sub: ch.sub });
+  } else {
+    r.merchant_rules = (r.merchant_rules || []).filter(x => x.match !== match);
+    r.merchant_rules.unshift({ match, note: ch.note || note, category: ch.category, sub: ch.sub });
+  }
+}
+
+// ===================================================================== review
+function review(el) {
+  const list = live().filter(t => t.review).sort((a, b) => b.date.localeCompare(a.date));
+  const groups = {};
+  for (const t of list) (groups[t.review] ||= []).push(t);
+  el.innerHTML = `<div class="page-head"><h1>Review</h1><div class="spacer"></div>
+      ${list.length ? `<span class="muted">${list.length} to check</span>` : ""}</div>
+    ${list.length ? `<p class="muted" style="margin-top:-8px">Pick the right category and tap <b>OK</b>. “Remember” teaches the app so the same store is sorted automatically next time.</p>
+    <div class="filters"><select id="rvGroup"><option value="">All reasons (${list.length})</option>${Object.entries(groups).map(([k, v]) => `<option value="${esc(k)}">${esc(k)} (${v.length})</option>`).join("")}</select></div>
+    <div id="rvList"></div>`
+    : `<div class="card empty"><div class="big">✅</div><h2>All caught up</h2><p>Nothing needs a second look.</p></div>`}`;
+  if (!list.length) return;
+  const draw = () => {
+    const g = $("#rvGroup").value;
+    const items = (g ? groups[g] : list).slice(0, 60);
+    $("#rvList").innerHTML = items.map(t => `
+      <div class="card rv" data-id="${t.id}">
+        <div class="rv-top"><div><b>${esc(txTitle(t))}</b> <span class="muted small">${dayName(t.date)} · ${esc(t.type === E.TRANSFER ? txMeta(t) : t.account)}</span></div>${amtHTML(t)}</div>
+        ${t.raw ? `<div class="rv-raw">${esc(t.raw)}</div>` : ""}
+        <div class="rv-why">${esc(t.review)}</div>
+        ${t.type === E.TRANSFER ? `<div class="rv-row"><button class="btn small" data-act="edit">Fix transfer…</button><button class="btn small" data-act="ok">It's fine</button></div>` : `
+        <div class="rv-row">
+          <select data-f="category" aria-label="Category">${catOptions(t.type, t.category)}</select>
+          <input type="text" data-f="note" value="${esc(t.note)}" aria-label="Name / store" placeholder="Name / store">
+        </div>
+        <div class="rv-row">
+          ${t.raw ? `<label class="check small"><input type="checkbox" data-f="remember"> Remember</label>` : ""}
+          <span style="flex:1"></span>
+          <button class="btn small ghost" data-act="edit">More…</button>
+          <button class="btn small primary" data-act="ok">OK</button>
+        </div>`}
+      </div>`).join("") + ((g ? groups[g] : list).length > 60 ? `<p class="muted small" style="text-align:center">Showing 60 — the rest appear as you clear these.</p>` : "");
+    $$(".rv", $("#rvList")).forEach(card => {
+      const t = S.txs[card.dataset.id];
+      const sel = $("select", card);
+      if (sel) sel.onchange = () => onCatSelect(sel, t.type);
+      $$("[data-act]", card).forEach(b => b.onclick = () => {
+        if (b.dataset.act === "edit") return openEdit(t);
+        const ch = { review: "" };
+        if (sel) { ch.category = sel.value; ch.note = $("[data-f=note]", card).value.trim() || t.note; if (ch.category !== t.category) ch.sub = ""; }
+        if ($("[data-f=remember]", card)?.checked) { rememberRule(t.raw, { ...t, ...ch }); save({ rules: true }); }
+        touch(t, ch); save();
+        card.style.transition = "opacity .2s"; card.style.opacity = 0;
+        setTimeout(() => { if (!live().some(x => x.review)) render(); else { review(el); } }, 200);
+      });
+    });
+  };
+  if (ui.rvGroup && groups[ui.rvGroup]) $("#rvGroup").value = ui.rvGroup;
+  $("#rvGroup").onchange = () => { ui.rvGroup = $("#rvGroup").value; draw(); };
+  draw();
+}
+
+// ===================================================================== import
+async function readFile(file) {
+  const name = file.name, lower = name.toLowerCase();
+  if (lower.endsWith(".pdf")) {
+    const pdfjs = await import("https://cdn.jsdelivr.net/npm/pdfjs-dist@4.10.38/build/pdf.min.mjs");
+    pdfjs.GlobalWorkerOptions.workerSrc = "https://cdn.jsdelivr.net/npm/pdfjs-dist@4.10.38/build/pdf.worker.min.mjs";
+    const doc = await pdfjs.getDocument({ data: new Uint8Array(await file.arrayBuffer()) }).promise;
+    const items = [];
+    for (let p = 1; p <= doc.numPages; p++) {
+      const tc = await (await doc.getPage(p)).getTextContent();
+      for (const it of tc.items) if (it.str && it.str.trim()) items.push({ page: p, x: it.transform[4], y: it.transform[5], s: it.str });
+    }
+    return { name, kind: "pdf", items };
+  }
+  if (/\.(xlsx|xls|ods)$/.test(lower)) {
+    const XLSX = await import("https://cdn.sheetjs.com/xlsx-0.20.3/package/xlsx.mjs");
+    const wb = XLSX.read(await file.arrayBuffer(), { cellDates: true });
+    const grid = XLSX.utils.sheet_to_json(wb.Sheets[wb.SheetNames[0]], { header: 1, raw: true });
+    return { name, kind: "grid", grid };
+  }
+  const text = await file.text();
+  if (lower.endsWith(".json")) return { name, kind: "json", text };
+  return { name, kind: "csv", text };
+}
+
+async function handleFiles(fileList) {
+  const files = [...fileList];
+  if (!files.length) return;
+  toast("Reading " + files.length + " file" + (files.length > 1 ? "s" : "") + "…", 60000);
+  const parsed = [];
+  for (const f of files) {
+    try { parsed.push(await readFile(f)); }
+    catch (e) { parsed.push({ name: f.name, kind: "error", error: "Couldn't read: " + e.message }); }
+  }
+  // JSON: a Pocketbook backup or a rules file
+  for (const j of parsed.filter(p => p.kind === "json")) {
+    try {
+      const data = JSON.parse(j.text);
+      if (data.txs && data.rules) { await restoreBackup(data); j.done = `Backup merged (${Object.keys(data.txs).length} transactions)`; }
+      else if (data.merchant_rules || data.accounts) {
+        if (confirm(`Replace your categorizing rules with the ones in ${j.name}?`)) { S.rules = { ...DEFAULT_RULES, ...data }; save({ rules: true }); j.done = "Rules loaded"; }
+        else j.done = "Skipped";
+      } else j.error = "Unrecognised JSON file";
+    } catch (e) { j.error = "Bad JSON: " + e.message; }
+  }
+  const stmt = parsed.filter(p => ["csv", "pdf", "grid"].includes(p.kind));
+  const extra = parsed.filter(p => !["csv", "pdf", "grid"].includes(p.kind)).map(p => ({ name: p.name, error: p.error, done: p.done }));
+  ui.pending = { files: stmt, extra };
+  runConvert();
+  $("#toast").hidden = true;
+  if (current() !== "import") location.hash = "import"; else render();
+}
+
+function runConvert() {
+  const p = ui.pending; if (!p) return;
+  // Money Manager history first so statement lines can be matched against it
+  const res = E.convert(p.files, S.rules, live());
+  p.info = res.info; p.txs = res.txs;
+  ui.importTab = p.txs.some(t => t.status === "new") ? "new" : "all";
+}
+
+async function restoreBackup(data) {
+  const before = Object.keys(S.txs).length;
+  S = Store.merge(S, { txs: {}, ...data });
+  await Store.set("state", S); save();
+  return Object.keys(S.txs).length - before;
+}
+
+function importView(el) {
+  const p = ui.pending;
+  el.innerHTML = `<div class="page-head"><h1>Import</h1></div>
+    <div class="drop" id="drop">
+      <div class="big" style="font-size:34px">📄</div>
+      <p><b>Drop statement files here</b> or</p>
+      <p><label class="btn primary">Choose files<input type="file" id="fileIn" multiple accept=".csv,.pdf,.xls,.xlsx,.json,text/csv,application/pdf" hidden></label></p>
+      <p class="muted small">Bank CSV downloads (TD, Wealthsimple and most other banks), PC Financial PDF statements,<br>Money Manager exports (.xls/.xlsx), or a Pocketbook backup. Files never leave this device.</p>
+    </div>
+    <div id="importResult"></div>
+    ${!p ? `<details class="card" style="margin-top:16px"><summary>Where do I get my statements?</summary>
+      <ul class="small">
+        <li><b>TD (chequing, savings, TFSA, credit card)</b>: EasyWeb → select account → <i>Download</i> → choose dates → <i>Spreadsheet (.csv)</i>. TD lets you go back about 18 months.</li>
+        <li><b>Wealthsimple</b>: web app → Activity → <i>Export</i> (CSV), or Settings → Documents for monthly statements.</li>
+        <li><b>PC Financial Mastercard</b>: pcfinancial.ca → Statements → download the PDF for each month.</li>
+        <li><b>Other banks</b>: look for “Download transactions” → CSV. Any CSV with Date, Description and Amount (or Debit/Credit) columns works.</li>
+        <li><b>Money Manager app</b>: Settings → Backup → Export to Excel, then import the file here to bring in your history with your categories.</li>
+      </ul>
+      <p class="small muted">Import as often as you like — anything already in the app is recognised and skipped.</p></details>` : ""}`;
+  const drop = $("#drop");
+  $("#fileIn").onchange = e => handleFiles(e.target.files);
+  drop.ondragover = e => { e.preventDefault(); drop.classList.add("over"); };
+  drop.ondragleave = () => drop.classList.remove("over");
+  drop.ondrop = e => { e.preventDefault(); drop.classList.remove("over"); handleFiles(e.dataTransfer.files); };
+  if (p) drawImport();
+}
+
+function drawImport() {
+  const p = ui.pending, box = $("#importResult");
+  const counts = { new: 0, exists: 0, dup: 0, skipped: 0 };
+  for (const t of p.txs) counts[t.status]++;
+  const sel = p.txs.filter(t => t.include).length;
+  const accts = accountList();
+  const tabs = [["new", `New (${counts.new})`], ["exists", `Already have (${counts.exists + counts.dup})`], ["skipped", `Skipped (${counts.skipped})`], ["all", "All"]];
+  const rows = p.txs.filter(t => ui.importTab === "all" || t.status === ui.importTab || (ui.importTab === "exists" && t.status === "dup"));
+  box.innerHTML = `
+    <div class="file-list">${[...p.info, ...p.extra].map((f, i) => `
+      <div class="card file-row">
+        <div class="name">${esc(f.name)}</div>
+        ${f.error ? `<span class="err small">${esc(f.error)}</span>` : f.done ? `<span class="small">${esc(f.done)}</span>` : `
+          <span class="muted small">${f.kind === "mm" ? "Money Manager history" : f.kind === "ws" ? "Wealthsimple" : f.kind === "card" ? "Credit card" : f.kind === "generic" ? "Bank CSV" : "Bank account"} · ${f.rows} rows · ${f.from} → ${f.to}${f.note ? " · " + esc(f.note) : ""}</span>
+          ${f.kind === "mm" || f.kind === "ws" ? `<span class="small">${esc(f.account)}</span>` : `
+          <select data-file="${i}" aria-label="Account for ${esc(f.name)}">
+            ${f.account ? "" : `<option value="">Which account is this?</option>`}
+            ${[...new Set([f.account, ...accts].filter(Boolean))].map(a => `<option ${a === f.account ? "selected" : ""}>${esc(a)}</option>`).join("")}
+            <option value="__new">＋ New account…</option></select>`}`}
+      </div>`).join("")}</div>
+    ${p.txs.length ? `
+    <div class="page-head" style="margin-bottom:10px">
+      <div class="seg" id="impTabs">${tabs.map(([k, l]) => `<button data-k="${k}" class="${ui.importTab === k ? "on" : ""}">${l}</button>`).join("")}</div>
+      <div class="spacer"></div>
+      <button class="btn" id="impCancel">Clear</button>
+      <button class="btn primary" id="impGo" ${sel ? "" : "disabled"}>Add ${sel} transaction${sel === 1 ? "" : "s"}</button>
+    </div>
+    <p class="muted small" style="margin:-4px 0 10px">${counts.new ? `Anything marked <span class="flag"></span> will wait for you in Review. You can change categories now or later.` : "Nothing new in these files — it's all already in the app."}</p>
+    <div class="table-wrap" style="max-height:60vh">
+      <table><thead><tr><th></th><th>Date</th><th>Account</th><th>Description</th><th>Category</th><th class="r">Amount</th></tr></thead>
+      <tbody>${rows.slice(0, 500).map(t => {
+        const i = p.txs.indexOf(t);
+        return `<tr>
+          <td><input type="checkbox" data-inc="${i}" ${t.include ? "checked" : ""} aria-label="Include"></td>
+          <td class="num" style="white-space:nowrap">${t.date}</td>
+          <td class="small">${esc(t.type === E.TRANSFER ? (t.account || "?") + " → " + (t.toAccount || "?") : t.account)}</td>
+          <td>${t.review && t.status === "new" ? '<span class="flag"></span>' : ""}${esc(txTitle(t))}<div class="raw">${esc(t.status === "new" ? t.raw || t.desc : t.status === "exists" ? "matches " + (t.match || "") : t.status === "dup" ? "already imported" : t.review)}</div></td>
+          <td>${t.type === E.TRANSFER ? '<span class="muted small">Transfer</span>' : t.status === "new" ? `<select data-cat="${i}">${catOptions(t.type, t.category)}</select>` : esc(t.category)}</td>
+          <td class="r num" style="white-space:nowrap">${t.type === E.INCOME ? "+" : t.type === E.EXPENSE ? "−" : ""}${money(t.amount)}</td></tr>`;
+      }).join("")}</tbody></table>
+      ${rows.length > 500 ? `<p class="muted small" style="padding:8px 12px">Showing first 500 of ${rows.length}.</p>` : ""}
+    </div>` : ""}`;
+  $$("[data-file]", box).forEach(s => s.onchange = () => {
+    let v = s.value;
+    if (v === "__new") { v = prompt("Account name (e.g. “RBC Chequing”):")?.trim(); if (!v) { drawImport(); return; } }
+    const f = p.files.find(x => x.name === p.info[+s.dataset.file].name);
+    if (f) f.account = v;
+    runConvert(); drawImport();
+  });
+  $$("#impTabs button", box).forEach(b => b.onclick = () => { ui.importTab = b.dataset.k; drawImport(); });
+  $$("[data-inc]", box).forEach(c => c.onchange = () => { p.txs[+c.dataset.inc].include = c.checked; drawImport(); });
+  $$("[data-cat]", box).forEach(s => s.onchange = () => {
+    const t = p.txs[+s.dataset.cat];
+    onCatSelect(s, t.type);
+    t.category = s.value; t.sub = ""; t.review = "";
+  });
+  if ($("#impCancel")) $("#impCancel").onclick = () => { ui.pending = null; render(); };
+  if ($("#impGo")) $("#impGo").onclick = () => {
+    const now = Date.now();
+    let n = 0;
+    for (const t of p.txs) {
+      if (!t.include) continue;
+      const { include, status, match, file, ...rest } = t;
+      S.txs[t.id] = { ...rest, file: file || "", updatedAt: now };
+      n++;
+    }
+    // Money Manager history brings its categories along
+    for (const t of p.txs) if (t.include && t.category && t.type !== E.TRANSFER) {
+      const key = t.type === E.INCOME ? "income" : "expense";
+      if (!S.categories[key].some(c => c.name === t.category)) S.categories[key].push({ name: t.category, subs: [] });
+    }
+    ui.pending = null;
+    save({ categories: true });
+    const rv = live().filter(t => t.review).length;
+    toast(`Added ${n} transactions${rv ? ` · ${rv} to review` : ""}`, 5000);
+    location.hash = rv ? "review" : "overview";
+  };
+}
+
+// =================================================================== settings
+function settingsView(el) {
+  const sync = settings.sync;
+  const accts = accountList();
+  const counts = {}; for (const t of live()) { counts[t.account] = (counts[t.account] || 0) + 1; if (t.toAccount) counts[t.toAccount] = (counts[t.toAccount] || 0) + 1; }
+  const cats = [...categoryList(E.EXPENSE).map(c => ({ ...c, t: "Spending" })), ...categoryList(E.INCOME).map(c => ({ ...c, t: "Income" }))];
+  const mr = S.rules.merchant_rules || [];
+  el.innerHTML = `<div class="page-head"><h1>Settings</h1></div>
+  <div class="stack">
+    <section class="card">
+      <h2>Sync between devices</h2>
+      ${sync ? `<div class="kv"><span class="muted">Repo</span><span>${esc(sync.repo)}</span><span class="muted">Last sync</span><span>${settings.lastSync ? new Date(settings.lastSync).toLocaleString() : "never"}</span></div>
+        <div class="row-gap" style="margin-top:12px"><button class="btn primary" id="syncNow">Sync now</button><button class="btn" id="syncOff">Disconnect</button></div>`
+      : `<p class="muted small">Your data lives on this device. To use the same data on your phone and computer, keep a copy in your own <b>private</b> GitHub repository:</p>
+        <ol class="steps small">
+          <li>Create a private repo, e.g. <code>finance-data</code> (github.com/new → Private).</li>
+          <li>Create a fine-grained token: GitHub → Settings → Developer settings → Fine-grained tokens → <i>Only select repositories</i> → that repo → Permissions → <b>Contents: Read and write</b>.</li>
+          <li>Paste both below, on each device.</li>
+        </ol>
+        <div class="two" style="display:grid;grid-template-columns:1fr 1fr;gap:10px">
+          <label class="field">Repo (owner/name)<input type="text" id="sRepo" placeholder="yourname/finance-data" autocapitalize="off" autocomplete="off"></label>
+          <label class="field">Token<input type="password" id="sTok" placeholder="github_pat_…" autocomplete="off"></label>
+        </div>
+        <div class="row-gap" style="margin-top:12px"><button class="btn primary" id="syncOn">Connect & sync</button></div>
+        <p class="muted small">The token is stored only on this device. The app itself is public; your data only ever goes to the repo you choose.</p>`}
+    </section>
+
+    <section class="card">
+      <h2>Backup</h2>
+      <p class="muted small">${live().length} transactions on this device. A backup file can be restored here or on another device (drop it on the Import page).</p>
+      <div class="row-gap"><button class="btn" id="dlBackup">Download backup</button><button class="btn" id="dlCsv">Export CSV</button>
+        <label class="btn">Restore / merge backup<input type="file" id="rsBackup" accept=".json,application/json" hidden></label></div>
+    </section>
+
+    <details class="card"><summary>Accounts (${accts.length})</summary>
+      <p class="muted small">Rename an account to fix a name, or rename one to match another to merge them.</p>
+      <div class="table-wrap"><table><tbody>${accts.map(a => `<tr><td>${esc(a)}</td><td class="r muted small">${counts[a] || 0}</td><td class="r"><button class="btn small" data-ren-acct="${esc(a)}">Rename</button></td></tr>`).join("")}</tbody></table></div>
+    </details>
+
+    <details class="card"><summary>Categories (${cats.length})</summary>
+      <p class="muted small">Rename to fix or merge categories everywhere. Add one with ＋ New category in any category menu.</p>
+      <div class="table-wrap"><table><tbody>${cats.map(c => `<tr><td>${esc(c.name)}</td><td class="muted small">${c.t}</td><td class="r muted small">${c.n}</td><td class="r"><button class="btn small" data-ren-cat="${esc(c.name)}" data-t="${c.t}">Rename</button></td></tr>`).join("")}</tbody></table></div>
+    </details>
+
+    <details class="card"><summary>Auto-categorize rules (${mr.length} stores)</summary>
+      <p class="muted small">When a statement line matches a store, it gets that category. New rules are added when you tick “Remember”. History also helps: a store you've categorized before gets the same category.</p>
+      <div class="table-wrap rules-list"><table><thead><tr><th>Matches</th><th>Category</th><th></th></tr></thead><tbody>
+        ${mr.map((r, i) => `<tr><td><code>${esc(r.match)}</code>${r.amount != null ? ` <span class="muted small">= $${r.amount}</span>` : ""}</td><td>${esc(r.category)}${r.sub ? ` <span class="muted small">· ${esc(r.sub)}</span>` : ""}</td><td class="r"><button class="icon-btn" data-del-rule="${i}" aria-label="Delete rule">✕</button></td></tr>`).join("")}
+      </tbody></table></div>
+      <details style="margin-top:12px"><summary class="small">Advanced: edit all rules as JSON</summary>
+        <p class="muted small">Includes account numbers → names (<code>accounts</code>), transfer rules, bank income rules and name aliases. Rules are regular expressions, first match wins.</p>
+        <textarea id="rulesJson" spellcheck="false">${esc(JSON.stringify(S.rules, null, 2))}</textarea>
+        <div class="row-gap" style="margin-top:8px"><button class="btn" id="saveRules">Save rules</button></div>
+      </details>
+      <div class="row-gap" style="margin-top:12px"><button class="btn" id="recat">Re-apply rules to transactions waiting for review</button></div>
+    </details>
+
+    <details class="card"><summary>Install as an app</summary>
+      <ul class="small">
+        <li><b>iPhone</b>: open this page in Safari → Share → <i>Add to Home Screen</i>.</li>
+        <li><b>Android</b>: Chrome menu → <i>Install app</i>.</li>
+        <li><b>Windows / Mac</b>: in Chrome or Edge, click the install icon in the address bar (or menu → <i>Install Pocketbook</i>). It then opens in its own window from the Start menu / desktop.</li>
+      </ul>
+    </details>
+
+    <section class="card">
+      <h2>Danger zone</h2>
+      <button class="btn danger" id="wipe">Erase all data on this device</button>
+      <p class="muted small">Doesn't touch your sync repo.</p>
+    </section>
+  </div>`;
+
+  if (sync) {
+    $("#syncNow").onclick = () => doSync(true);
+    $("#syncOff").onclick = async () => { if (!confirm("Stop syncing on this device? (Your data stays here and in the repo.)")) return; settings.sync = null; await Store.set("settings", settings); $("#syncStatus").textContent = ""; render(); };
+  } else $("#syncOn").onclick = async () => {
+    const repo = $("#sRepo").value.trim().replace(/^https:\/\/github\.com\//, "").replace(/\/$/, ""), token = $("#sTok").value.trim();
+    if (!/^[\w.-]+\/[\w.-]+$/.test(repo) || !token) return toast("Enter the repo as owner/name and a token");
+    settings.sync = { repo, token }; await Store.set("settings", settings);
+    await doSync(true);
+    render();
+  };
+  $("#dlBackup").onclick = () => download(`pocketbook-backup-${today()}.json`, JSON.stringify(S), "application/json");
+  $("#dlCsv").onclick = () => {
+    const head = ["Date", "Type", "Account", "To account", "Category", "Subcategory", "Name", "Note", "Amount", "Bank description"];
+    const lines = live().sort((a, b) => a.date.localeCompare(b.date)).map(t => [t.date, t.type, t.account, t.toAccount, t.category, t.sub, t.note, t.desc, (t.type === E.EXPENSE ? -t.amount : t.amount).toFixed(2), t.raw]);
+    download(`pocketbook-${today()}.csv`, [head, ...lines].map(r => r.map(c => `"${String(c ?? "").replace(/"/g, '""')}"`).join(",")).join("\r\n"), "text/csv");
+  };
+  $("#rsBackup").onchange = e => handleFiles(e.target.files);
+  $$("[data-ren-acct]").forEach(b => b.onclick = () => {
+    const old = b.dataset.renAcct, nu = prompt(`Rename “${old}” to:`, old)?.trim();
+    if (!nu || nu === old) return;
+    for (const t of live()) { if (t.account === old) touch(t, { account: nu }); if (t.toAccount === old) touch(t, { toAccount: nu }); }
+    for (const [k, v] of Object.entries(S.rules.accounts || {})) if (v === old) S.rules.accounts[k] = nu;
+    S.rules.account_aliases = { ...(S.rules.account_aliases || {}), [old]: nu };
+    save({ rules: true }); render(); toast("Renamed");
+  });
+  $$("[data-ren-cat]").forEach(b => b.onclick = () => {
+    const old = b.dataset.renCat, nu = prompt(`Rename category “${old}” to:`, old)?.trim();
+    if (!nu || nu === old) return;
+    const type = b.dataset.t === "Income" ? E.INCOME : E.EXPENSE, key = type === E.INCOME ? "income" : "expense";
+    for (const t of live()) if (t.type === type && t.category === old) touch(t, { category: nu });
+    const list = S.categories[key], c = list.find(c => c.name === old);
+    if (c) { if (list.some(x => x.name === nu)) list.splice(list.indexOf(c), 1); else c.name = nu; }
+    for (const r of [...(S.rules.merchant_rules || []), ...(S.rules.bank_rules || [])]) if (r.category === old) r.category = nu;
+    S.rules.category_aliases = { ...(S.rules.category_aliases || {}), [old]: nu };
+    save({ rules: true, categories: true }); render(); toast("Renamed");
+  });
+  $$("[data-del-rule]").forEach(b => b.onclick = () => { S.rules.merchant_rules.splice(+b.dataset.delRule, 1); save({ rules: true }); settingsView(el); $$("details", el)[2].open = true; });
+  $("#saveRules").onclick = () => {
+    try { S.rules = { ...DEFAULT_RULES, ...JSON.parse($("#rulesJson").value) }; save({ rules: true }); toast("Rules saved"); }
+    catch (e) { toast("That's not valid JSON: " + e.message, 6000); }
+  };
+  $("#recat").onclick = () => {
+    const hist = E.learnHistory(live());
+    let n = 0;
+    for (const t of live().filter(t => t.review && t.raw && t.type === E.EXPENSE)) {
+      const r = E.matchRule(S.rules.merchant_rules, t.raw, t.amount);
+      const h = hist[E.norm(E.cleanNote(t.raw))];
+      if (r) { touch(t, { category: r.category, sub: r.sub || "", note: r.note || t.note, review: r.review ? t.review : "" }); n++; }
+      else if (h && h[0] === E.EXPENSE) { touch(t, { category: h[1], sub: h[2], review: "" }); n++; }
+    }
+    save(); toast(`Updated ${n} transaction${n === 1 ? "" : "s"}`); render();
+  };
+  $("#wipe").onclick = async () => {
+    if (!confirm("Erase every transaction, rule and setting on this device? This can't be undone (download a backup first if unsure).")) return;
+    S = blankState(); settings = { sync: null, lastSync: 0 };
+    await Store.set("state", S); await Store.set("settings", settings); render(); toast("Erased");
+  };
+}
+
+function download(name, text, type) {
+  const a = document.createElement("a");
+  a.href = URL.createObjectURL(new Blob([text], { type }));
+  a.download = name; a.click();
+  setTimeout(() => URL.revokeObjectURL(a.href), 2000);
+}
+
+// ======================================================================= boot
+(async function boot() {
+  try {
+    const saved = await Store.get("state");
+    if (saved) S = { ...blankState(), ...saved, rules: { ...DEFAULT_RULES, ...(saved.rules || {}) } };
+    settings = (await Store.get("settings")) || settings;
+  } catch (e) { console.error(e); toast("Couldn't open local storage: " + e.message, 8000); }
+  // files shared to the app / dropped anywhere
+  document.addEventListener("dragover", e => e.preventDefault());
+  document.addEventListener("drop", e => { if (!e.target.closest("#drop")) { e.preventDefault(); handleFiles(e.dataTransfer.files); } });
+  render();
+  if (settings.sync) doSync();
+  if ("serviceWorker" in navigator && location.protocol === "https:") navigator.serviceWorker.register("sw.js");
+})();
