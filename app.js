@@ -837,7 +837,7 @@ async function folderHandle() { try { return await Store.get("folder"); } catch 
 
 async function pickFolder() {
   try {
-    const h = await window.showDirectoryPicker({ id: "pocketbook-statements", mode: "read" });
+    const h = await window.showDirectoryPicker({ id: "pocketbook-statements", mode: "read", startIn: "documents" });
     await Store.set("folder", h);
     await Store.set("seenFiles", {});
     await scanFolder(true);
