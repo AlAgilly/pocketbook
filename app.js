@@ -159,6 +159,7 @@ function txIcon(t) {
 function txTitle(t) { return t.note || (t.raw ? E.cleanNote(t.raw) : "") || (t.type === E.TRANSFER ? "Transfer" : bare(t.category) || "—"); }
 function txMeta(t) {
   if (t.type === E.TRANSFER) return `${t.account || "?"} → ${t.toAccount || "?"}`;
+  if (t.splits?.length > 1) return [`Split: ${t.splits.map(s => bare(s.category)).filter((v, i, a) => a.indexOf(v) === i).join(", ")}`, t.account].join(" · ");
   return [bare(t.category) + (t.sub ? " · " + t.sub : ""), t.account].filter(Boolean).join(" · ");
 }
 function amtHTML(t) {
@@ -333,8 +334,8 @@ function filtered() {
   return live().filter(t =>
     (!f.month || t.date.startsWith(f.month)) &&
     (!f.account || t.account === f.account || t.toAccount === f.account) &&
-    (!f.category || t.category === f.category) &&
-    (!f.category || !f.sub || (f.sub === "__none" ? !t.sub : t.sub === f.sub)) &&
+    (!f.category || [t, ...(t.splits || [])].some(p => p.category === f.category &&
+      (!f.sub || (f.sub === "__none" ? !p.sub : p.sub === f.sub)))) &&
     (!f.type || t.type === f.type) &&
     (!q || norm([t.note, t.raw, t.desc, t.category, t.sub, t.account, t.toAccount, t.amount.toFixed(2)].join(" ")).includes(q))
   ).sort((a, b) => b.date.localeCompare(a.date) || (b.updatedAt || 0) - (a.updatedAt || 0));
@@ -345,7 +346,7 @@ function transactions(el) {
   const f = ui.filters;
   const allCats = [...new Set([...categoryList(E.EXPENSE), ...categoryList(E.INCOME)].map(c => c.name))].sort((a, b) => bare(a).localeCompare(bare(b)));
   el.innerHTML = `
-    <div class="page-head"><h1>Activity</h1><div class="spacer"></div><button class="btn primary" id="addTx">＋ Add</button></div>
+    <div class="page-head"><h1>Activity</h1><div class="spacer"></div><label class="btn" title="Scan a receipt and split it by category">📷 Receipt<input type="file" id="rcptIn" accept="image/*" hidden></label><button class="btn primary" id="addTx">＋ Add</button></div>
     <div class="filters">
       <input type="search" id="fq" placeholder="Search store, note, amount…" value="${esc(f.q)}" aria-label="Search">
       <select id="fm" aria-label="Month"><option value="">All months</option>${months().map(m => `<option value="${m}" ${m === f.month ? "selected" : ""}>${monthName(m)}</option>`).join("")}</select>
@@ -365,6 +366,7 @@ function transactions(el) {
   $("#fc").onchange = e => { f.category = e.target.value; f.sub = ""; transactions(el); };
   if ($("#fs")) $("#fs").onchange = e => { f.sub = e.target.value; upd(); };
   $("#addTx").onclick = () => openEdit(null);
+  $("#rcptIn").onchange = e => { const f = e.target.files[0]; e.target.value = ""; if (f) scanReceipt(f, null); };
   drawList();
 }
 
@@ -415,6 +417,12 @@ function openEdit(t, onDone) {
       <label class="field">Name / store<input type="text" name="note" value="${esc(t.note)}"></label>
     </div>
     <label class="field">Note<input type="text" name="desc" value="${esc(t.desc)}" placeholder="optional"></label>
+    ${!isNew ? `<div id="splitWrap" class="split-box">
+      ${t.splits?.length ? `<div class="small"><b>Split from receipt</b>${t.receipt?.store ? " · " + esc(t.receipt.store) : ""}</div>
+        ${t.splits.map(s => `<div class="split-line"><span>${esc(s.category)}${s.sub ? ` <span class="muted">· ${esc(s.sub)}</span>` : ""}<br><span class="muted small">${esc(s.items.slice(0, 4).join(", "))}${s.items.length > 4 ? ` +${s.items.length - 4}` : ""}</span></span><span class="num">${money(s.amount)}</span></div>`).join("")}
+        <div class="row-gap"><button type="button" class="btn small" id="splitEdit">Edit items</button><label class="btn small ghost">New photo<input type="file" accept="image/*" id="splitPhoto" hidden></label><button type="button" class="btn small ghost" id="splitRemove">Remove split</button></div>`
+      : `<label class="btn small">📷 Split with a receipt photo<input type="file" accept="image/*" id="splitPhoto" hidden></label>`}
+    </div>` : ""}
     <div id="applyWrap" class="stack" style="gap:6px">
       ${sameMerchant.length ? `<label class="check"><input type="checkbox" name="applyAll"> Also set the category on ${sameMerchant.length} other “${esc(t.note)}” transaction${sameMerchant.length > 1 ? "s" : ""}</label>` : ""}
       <label class="check" id="trackWrap"><input type="checkbox" name="trackSub" ${(S.rules.subs_force || []).includes(E.norm(t.note || (t.raw ? E.cleanNote(t.raw) : ""))) ? "checked" : ""}> Track as a subscription</label>
@@ -445,11 +453,16 @@ function openEdit(t, onDone) {
     $("#acctLab").textContent = tr ? "From account" : "Account";
     $("#applyWrap").hidden = tr;
     $("#trackWrap").hidden = type !== E.EXPENSE;
+    if ($("#splitWrap")) $("#splitWrap").hidden = type !== E.EXPENSE;
+    $("#catWrap").classList.toggle("dim", !!t.splits?.length);
     $$("#typeSeg button").forEach(b => b.classList.toggle("on", b.dataset.v === type));
   };
   $$("#typeSeg button").forEach(b => (b.onclick = () => { type = b.dataset.v; fillCats(); applyType(); }));
   form.category.onchange = () => { onCatSelect(form.category, type); fillSubs(); };
   fillCats(); applyType();
+  if ($("#splitPhoto")) $("#splitPhoto").onchange = e => { const f = e.target.files[0]; if (f) { dlg.close(); scanReceipt(f, S.txs[t.id]); } };
+  if ($("#splitEdit")) $("#splitEdit").onclick = () => { dlg.close(); openReceipt({ ...S.txs[t.id].receipt }, S.txs[t.id]); };
+  if ($("#splitRemove")) $("#splitRemove").onclick = () => { touch(S.txs[t.id], { splits: null, receipt: null }); save(); dlg.close(); render(); toast("Split removed"); };
   if ($("#delTx")) $("#delTx").onclick = () => {
     if (!confirm("Delete this transaction?")) return;
     touch(S.txs[t.id], { deleted: true }); save(); dlg.close(); render(); toast("Deleted");
@@ -749,6 +762,213 @@ function commitImport(txs) {
   }
   save({ categories: true });
   return n;
+}
+
+// =================================================================== receipts
+let tessLoad;
+function loadTesseract() {
+  return (tessLoad ||= new Promise((res, rej) => {
+    if (window.Tesseract) return res(window.Tesseract);
+    const s = document.createElement("script");
+    s.src = "https://cdn.jsdelivr.net/npm/tesseract.js@5.1.1/dist/tesseract.min.js";
+    s.onload = () => res(window.Tesseract); s.onerror = () => { tessLoad = null; rej(new Error("Couldn't load the text reader (are you offline?)")); };
+    document.head.appendChild(s);
+  }));
+}
+/** Downscale + greyscale + stretch contrast: faster and more accurate OCR, kinder to phone memory. */
+async function prepImage(file) {
+  const bmp = await createImageBitmap(file).catch(async () => {
+    const img = new Image(); img.src = URL.createObjectURL(file); await img.decode(); return img;
+  });
+  const scale = Math.min(1, 1800 / Math.max(bmp.width, bmp.height));
+  const c = document.createElement("canvas");
+  c.width = Math.round(bmp.width * scale); c.height = Math.round(bmp.height * scale);
+  const g = c.getContext("2d", { willReadFrequently: true });
+  g.drawImage(bmp, 0, 0, c.width, c.height);
+  const im = g.getImageData(0, 0, c.width, c.height), px = im.data;
+  let lo = 255, hi = 0;
+  const lum = new Uint8ClampedArray(px.length / 4);
+  for (let i = 0; i < lum.length; i++) { const v = (px[i * 4] * 0.3 + px[i * 4 + 1] * 0.59 + px[i * 4 + 2] * 0.11) | 0; lum[i] = v; }
+  const hist = new Array(256).fill(0); for (const v of lum) hist[v]++;
+  let acc = 0; for (let v = 0; v < 256; v++) { acc += hist[v]; if (acc > lum.length * 0.02) { lo = v; break; } }
+  acc = 0; for (let v = 255; v >= 0; v--) { acc += hist[v]; if (acc > lum.length * 0.02) { hi = v; break; } }
+  const span = Math.max(1, hi - lo);
+  for (let i = 0; i < lum.length; i++) { const v = Math.max(0, Math.min(255, ((lum[i] - lo) * 255) / span)); px[i * 4] = px[i * 4 + 1] = px[i * 4 + 2] = v; }
+  g.putImageData(im, 0, 0);
+  return c;
+}
+async function scanReceipt(file, tx) {
+  toast("Reading receipt… 0%", 120000);
+  try {
+    const T = await loadTesseract();
+    const canvas = await prepImage(file);
+    const worker = await T.createWorker("eng", 1, { logger: m => { if (m.status === "recognizing text") $("#toast").textContent = `Reading receipt… ${Math.round(m.progress * 100)}%`; } });
+    await worker.setParameters({ tessedit_pageseg_mode: "6", preserve_interword_spaces: "1" });
+    const { data } = await worker.recognize(canvas);
+    await worker.terminate();
+    $("#toast").hidden = true;
+    const r = E.parseReceipt(data.text);
+    if (!r.items.length) toast("Couldn't find item prices on that photo — you can type them in.", 6000);
+    r.items = r.items.map(i => ({ ...i, ...categorizeItem(i.name, r.store, tx) }));
+    r.raw = data.text;
+    openReceipt(r, tx);
+  } catch (e) { toast("Receipt scan failed: " + e.message, 7000); console.error(e); }
+}
+
+function findCat(re, fallback) {
+  const list = categoryList(E.EXPENSE);
+  return list.find(c => re.test(bare(c.name)) || re.test(c.name))?.name || fallback;
+}
+function findSub(cat, re, fallback) {
+  return subsOf(E.EXPENSE, cat).find(x => re.test(x)) || fallback;
+}
+const BUCKET_TO = {
+  pet: () => { const c = findCat(/🐈|🐕|🐾|🐶|🐱|\bpets?\b|\bcats?\b|\bdogs?\b/i, "🐾 Pets"); return [c, findSub(c, /food/i, "")]; },
+  grocery: () => { const c = findCat(/^food|grocer/i, "🍜 Food"); return [c, findSub(c, /grocer/i, "Groceries")]; },
+  prepared: () => { const c = findCat(/^food/i, "🍜 Food"); return [c, findSub(c, /eating out|restaurant|take ?out/i, "Eating out")]; },
+  alcohol: () => { const c = findCat(/^food/i, "🍜 Food"); return [c, findSub(c, /alcohol|drinks|liquor/i, "Alcohol")]; },
+  household: () => { const c = findCat(/household|housing|home/i, "🏠 Housing"); return [c, findSub(c, /suppl|clean|household/i, c.match(/household/i) ? "" : "Supplies")]; },
+  personal: () => { const c = findCat(/personal care/i, null) || findCat(/shopping/i, "💄 Shopping"); return [c, c.match(/personal/i) ? "" : findSub(c, /personal|beauty|care/i, "Personal care")]; },
+  pharmacy: () => { const c = findCat(/health/i, "🧘🏼 Health"); return [c, findSub(c, /pharm|medic/i, "Pharmacy")]; },
+  electronics: () => { const c = findCat(/electronic/i, null) || findCat(/shopping/i, "💄 Shopping"); return [c, c.match(/electronic/i) ? "" : findSub(c, /electronic|tech/i, "Electronics")]; },
+  clothing: () => { const c = findCat(/cloth/i, null) || findCat(/shopping/i, "💄 Shopping"); return [c, c.match(/cloth/i) ? "" : findSub(c, /cloth|apparel/i, "Clothes")]; },
+  office: () => { const c = findCat(/shopping/i, "💄 Shopping"); return [c, findSub(c, /office|station|suppl/i, "Supplies")]; },
+  toys: () => { const c = findCat(/shopping/i, "💄 Shopping"); return [c, findSub(c, /toy|gift/i, "Toys")]; },
+  baby: () => [findCat(/family|baby|kids/i, "🫶 Family"), ""],
+};
+/** learned item rule > keyword bucket > the purchase's own category */
+function categorizeItem(name, store, tx) {
+  const learned = (S.rules.item_rules || {})[E.itemKey(name)];
+  if (learned) return { category: learned.category, sub: learned.sub || "", how: "learned" };
+  const b = E.itemBucket(name);
+  if (b && BUCKET_TO[b]) { const [category, sub] = BUCKET_TO[b](); return { category, sub, how: "guess" }; }
+  const fallback = tx?.category && tx.type === E.EXPENSE ? tx.category : (E.learnHistory(live())[E.norm(E.cleanNote(store || ""))]?.[1] || "Other");
+  return { category: fallback, sub: tx?.category === fallback ? tx.sub || "" : "", how: "unsure" };
+}
+
+/** the account most of the last 60 days of spending went through */
+function recentCardAccount() {
+  const since = new Date(Date.now() - 60 * 864e5).toISOString().slice(0, 10), n = {};
+  let latest = "";
+  for (const t of live()) if (t.type === E.EXPENSE && t.account) { if (t.date >= since) n[t.account] = (n[t.account] || 0) + 1; if (t.date > latest) latest = t.date; }
+  if (!Object.keys(n).length) for (const t of live()) if (t.type === E.EXPENSE && t.account && E.days(latest, t.date) < 60) n[t.account] = (n[t.account] || 0) + 1;
+  return Object.entries(n).sort((a, b) => b[1] - a[1])[0]?.[0] || "";
+}
+/** candidate purchases for a receipt: same total, close date, similar store */
+function receiptMatches(r) {
+  const storeKey = E.norm(r.store || "").split(" ")[0] || "";
+  return live().filter(t => t.type === E.EXPENSE).map(t => {
+    let score = 0;
+    if (r.total && Math.abs(t.amount - r.total) < 0.015) score += 10; else if (r.total && Math.abs(t.amount - r.total) < 1) score += 2;
+    const dd = r.date ? Math.abs(E.days(t.date, r.date)) : Math.abs(E.days(t.date, today()));
+    if (dd <= 3) score += 5; else if (dd <= 10) score += 2; else if (dd > 45) score -= 10;
+    if (storeKey.length > 2 && E.norm(txTitle(t) + " " + (t.raw || "")).includes(storeKey)) score += 4;
+    return { t, score };
+  }).filter(x => x.score >= 9).sort((a, b) => b.score - a.score).slice(0, 6).map(x => x.t);
+}
+
+function openReceipt(r, tx) {
+  r.items = (r.items || []).map(i => ({ ...i }));
+  const dlg = $("#editDlg");
+  dlg.classList.add("wide");
+  const matches = tx ? [tx] : receiptMatches(r);
+  let linkId = tx ? tx.id : matches[0]?.id || "__new";
+  const accts = accountList();
+  const draw = () => {
+    const sum = r.items.reduce((a, i) => a + (+i.amount || 0), 0);
+    const total = +r.total || 0;
+    const extra = total ? total - sum : 0;
+    const preview = E.buildSplits(r.items.map(i => ({ ...i, amount: +i.amount || 0 })), total || sum);
+    dlg.innerHTML = `<form class="dlg" method="dialog">
+      <div class="dlg-head"><h2 style="margin:0">Receipt</h2><button class="icon-btn" value="cancel" formnovalidate aria-label="Close">✕</button></div>
+      <div class="two three">
+        <label class="field">Store<input type="text" name="store" value="${esc(r.store || "")}"></label>
+        <label class="field">Date<input type="date" name="date" value="${esc(r.date || today())}"></label>
+        <label class="field">Total paid<input type="number" step="0.01" min="0" name="total" value="${total ? total.toFixed(2) : ""}" inputmode="decimal"></label>
+      </div>
+      <label class="field">Purchase this receipt belongs to
+        <select name="link">${tx ? `<option value="${tx.id}">${esc(txTitle(tx))} · ${money(tx.amount)} · ${shortDate(tx.date)}</option>` :
+          matches.map(m => `<option value="${m.id}" ${m.id === linkId ? "selected" : ""}>${esc(txTitle(m))} · ${money(m.amount)} · ${shortDate(m.date)} · ${esc(m.account)}</option>`).join("") +
+          `<option value="__new" ${linkId === "__new" ? "selected" : ""}>Add as a new purchase…</option>`}</select></label>
+      ${linkId === "__new" && !tx ? `<label class="field">Paid from<input type="text" name="account" list="rcptAccts" value="${esc(r.account || recentCardAccount() || accts[0] || "")}"><datalist id="rcptAccts">${accts.map(a => `<option value="${esc(a)}">`).join("")}</datalist></label>
+        <p class="muted small" style="margin:-4px 0 0">When the bank statement arrives later, it's matched to this purchase instead of being added twice.</p>` : ""}
+      <div class="items">
+        <div class="item head small muted"><span>Item</span><span>Price</span><span>Category</span><span></span></div>
+        ${r.items.map((i, n) => `<div class="item ${i.how === "unsure" ? "unsure" : ""}" data-n="${n}">
+          <input type="text" data-f="name" value="${esc(i.name)}" aria-label="Item name">
+          <input type="number" step="0.01" data-f="amount" value="${(+i.amount || 0).toFixed(2)}" aria-label="Price" inputmode="decimal">
+          <span class="cat2"><select data-f="category" aria-label="Category">${catOptions(E.EXPENSE, i.category)}</select><select data-f="sub" aria-label="Subcategory">${subOptions(E.EXPENSE, i.category, i.sub)}</select></span>
+          <button type="button" class="icon-btn" data-del="${n}" aria-label="Remove item">✕</button></div>`).join("")}
+        <button type="button" class="btn small ghost" id="addItem">＋ Add item</button>
+      </div>
+      <div class="rcpt-sum small">
+        <div><span>Items</span><span class="num">${money(sum)}</span></div>
+        ${total ? `<div><span>Tax &amp; other ${extra >= 0 ? "(spread across items)" : ""}</span><span class="num">${money(extra)}</span></div>` : ""}
+        ${total && (extra < -0.01 || extra > total * 0.2) ? `<div class="rv-why">${extra < 0 ? "Items add up to more than the total" : "Items add up to a lot less than the total"} — a price may have been misread. Check against the photo.</div>` : ""}
+        <div class="split-preview">${preview.map(s => `<span class="chip">${esc(bare(s.category) || s.category)}${s.sub ? " · " + esc(s.sub) : ""} <b class="num">${money(s.amount)}</b></span>`).join("")}</div>
+      </div>
+      <label class="check small"><input type="checkbox" name="learn" checked> Remember these item categories for next time</label>
+      ${r.raw ? `<details class="small"><summary class="muted">What the scanner read</summary><pre class="ocr">${esc(r.raw)}</pre></details>` : ""}
+      <div class="dlg-foot"><button class="btn" value="cancel" formnovalidate>Cancel</button><button class="btn primary" value="save">Save split</button></div>
+    </form>`;
+    const form = $("form", dlg);
+    const sync = () => {
+      r.store = form.store.value; r.date = form.date.value; r.total = parseFloat(form.total.value) || 0;
+      if (form.account) r.account = form.account.value;
+      $$(".item[data-n]", form).forEach(row => {
+        const i = r.items[+row.dataset.n];
+        i.name = $("[data-f=name]", row).value; i.amount = parseFloat($("[data-f=amount]", row).value) || 0;
+        i.category = $("[data-f=category]", row).value; i.sub = $("[data-f=sub]", row).value === "__newsub" ? "" : $("[data-f=sub]", row).value;
+      });
+    };
+    $$(".item[data-n]", form).forEach(row => {
+      const i = r.items[+row.dataset.n];
+      const cs = $("[data-f=category]", row), ss = $("[data-f=sub]", row);
+      cs.onchange = () => { onCatSelect(cs, E.EXPENSE); ss.innerHTML = subOptions(E.EXPENSE, cs.value, ""); i.how = "set"; sync(); draw(); };
+      ss.onchange = () => { onSubSelect(ss, E.EXPENSE, cs.value); i.how = "set"; sync(); draw(); };
+      $("[data-f=amount]", row).onchange = () => { sync(); draw(); };
+      $("[data-f=name]", row).onchange = () => {
+        sync();
+        if (i.how !== "set") Object.assign(i, categorizeItem(i.name, r.store, tx));
+        draw();
+      };
+    });
+    form.total.onchange = () => { sync(); draw(); };
+    form.link.onchange = () => { sync(); linkId = form.link.value; draw(); };
+    $$("[data-del]", form).forEach(b => b.onclick = () => { sync(); r.items.splice(+b.dataset.del, 1); draw(); });
+    $("#addItem").onclick = () => { sync(); r.items.push({ name: "", amount: 0, category: r.items[0]?.category || "Other", sub: "", how: "set" }); draw(); $$(".item[data-n] [data-f=name]", form).pop()?.focus(); };
+    form.onsubmit = e => {
+      if (e.submitter?.value !== "save") { dlg.classList.remove("wide"); return; }
+      sync();
+      const items = r.items.filter(i => i.name.trim() && i.amount > 0);
+      if (!items.length) { e.preventDefault(); toast("Add at least one item with a price"); return; }
+      const total = r.total || items.reduce((a, i) => a + i.amount, 0);
+      const splits = E.buildSplits(items, total);
+      const receipt = { store: r.store, date: r.date, total, items: items.map(({ name, amount, category, sub }) => ({ name, amount, category, sub })) };
+      let target = linkId !== "__new" ? S.txs[linkId] : null;
+      if (target && Math.abs(target.amount - total) > 0.015 && !confirm(`That purchase is ${money(target.amount)} but the receipt total is ${money(total)}. Split it anyway? (The parts will be scaled to ${money(target.amount)}.)`)) { e.preventDefault(); return; }
+      if (target && Math.abs(target.amount - total) > 0.015) splits.splice(0, splits.length, ...E.buildSplits(items, target.amount));
+      const main = splits[0];
+      if (target) touch(target, { splits, receipt, category: main.category, sub: main.sub, review: "" });
+      else {
+        const id = uid();
+        touch({ id }, { id, date: r.date || today(), account: (r.account || "").trim() || accountList()[0] || "Cash", amount: Math.round(total * 100) / 100, type: E.EXPENSE,
+          category: main.category, sub: main.sub, note: (r.store || "Receipt").toUpperCase(), desc: "", raw: "", source: "manual", splits, receipt, toAccount: "" });
+      }
+      if (form.learn.checked) {
+        S.rules.item_rules ||= {};
+        for (const i of items) { const k = E.itemKey(i.name); if (k.length > 1) S.rules.item_rules[k] = { category: i.category, sub: i.sub || "" }; }
+      }
+      for (const s of splits) if (s.sub) addSub(E.EXPENSE, s.category, s.sub);
+      save({ rules: form.learn.checked });
+      dlg.classList.remove("wide");
+      render();
+      toast(`Split into ${splits.length} categor${splits.length === 1 ? "y" : "ies"}`);
+    };
+  };
+  dlg.onclose = () => dlg.classList.remove("wide");
+  draw();
+  if (!dlg.open) dlg.showModal();
 }
 
 // ============================================================== subscriptions
@@ -1098,7 +1318,7 @@ function settingsView(el) {
   $("#dlBackup").onclick = () => download(`pocketbook-backup-${today()}.json`, JSON.stringify(S), "application/json");
   $("#dlCsv").onclick = () => {
     const head = ["Date", "Type", "Account", "To account", "Category", "Subcategory", "Name", "Note", "Amount", "Bank description"];
-    const lines = live().sort((a, b) => a.date.localeCompare(b.date)).map(t => [t.date, t.type, t.account, t.toAccount, t.category, t.sub, t.note, t.desc, (t.type === E.EXPENSE ? -t.amount : t.amount).toFixed(2), t.raw]);
+    const lines = live().sort((a, b) => a.date.localeCompare(b.date)).map(t => [t.date, t.type, t.account, t.toAccount, t.splits?.length > 1 ? "Split: " + t.splits.map(s => `${s.category}${s.sub ? " / " + s.sub : ""} ${s.amount.toFixed(2)}`).join("; ") : t.category, t.sub, t.note, t.desc, (t.type === E.EXPENSE ? -t.amount : t.amount).toFixed(2), t.raw]);
     download(`pocketbook-${today()}.csv`, [head, ...lines].map(r => r.map(c => `"${String(c ?? "").replace(/"/g, '""')}"`).join(",")).join("\r\n"), "text/csv");
   };
   $("#rsBackup").onchange = e => handleFiles(e.target.files);

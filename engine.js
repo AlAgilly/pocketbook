@@ -538,7 +538,9 @@ export function convert(files, rules, existing, opts = {}) {
   pairTransfers(txs, new Set(info.map(i => i.account)));
   const known = new Set(live.map(t => t.id));
   const batch = new Set();
-  for (const t of mmTxs) { t.status = known.has(t.id) || batch.has(t.id) ? "dup" : "new"; batch.add(t.id); }
+  for (const t of mmTxs) { if (known.has(t.id) || batch.has(t.id)) t.status = "dup"; batch.add(t.id); }
+  // Money Manager entries for things already imported from a statement (or Apple Pay) are "exists"
+  markExisting(mmTxs, live.filter(t => t.source === "file" || t.source === "wallet"), known);
   // MM entries already cover statement lines -> statement lines matching them are "exists"
   markExisting(txs, [...live.filter(t => t.source !== "file"), ...mmTxs.filter(t => t.status === "new")], known);
   const all = [...mmTxs, ...txs];
@@ -626,10 +628,13 @@ export function summarize(txs, month) {
     if (t.deleted || t.date.slice(0, 7) !== month) continue;
     if (t.type === EXPENSE) {
       spent += t.amount;
-      const c = (byCat[t.category || "Other"] ||= { total: 0, n: 0, subs: {} });
-      c.total += t.amount; c.n++;
-      const sc = (c.subs[t.sub || ""] ||= { total: 0, n: 0 });
-      sc.total += t.amount; sc.n++;
+      // a receipt-split purchase counts each part under its own category
+      for (const part of t.splits?.length ? t.splits : [t]) {
+        const c = (byCat[part.category || "Other"] ||= { total: 0, n: 0, subs: {} });
+        c.total += part.amount; c.n++;
+        const sc = (c.subs[part.sub || ""] ||= { total: 0, n: 0 });
+        sc.total += part.amount; sc.n++;
+      }
     }
     else if (t.type === INCOME) income += t.amount;
   }
@@ -724,4 +729,115 @@ export function detectSubscriptions(txs, opts = {}) {
     }
   }
   return out.sort((a, b) => b.monthly - a.monthly);
+}
+
+// ------------------------------------------------------------------ receipts
+const SKIP_LINE = /\b(SUB ?-?TOTAL|TOTAL|BALANCE|TAX|HST|GST|PST|QST|CHANGE|CASH|TEND|VISA|MASTERCARD|MASTER CARD|AMEX|DEBIT|CREDIT|INTERAC|APPROVED|AUTH|ACCOUNT|CARD ?#|REF ?#|TRANS|TERMINAL|SAVED|YOU SAVED|POINTS|PC OPTIMUM|BONUS|ITEMS SOLD|# ?ITEMS|PAYMENT|ROUNDING|TIP|GRATUITY|AMOUNT|PURCHASE)\b/i;
+const PRICE_END = /^(.*?)[\s.:]+(-?\$?\s?\d{1,4}[.,]\d{2})\s*(-)?\s*[A-Z0-9*]{0,2}\s*$/;
+
+/**
+ * Pull items and totals out of OCR'd receipt text.
+ * Returns {store, date, items:[{name, amount, qty}], subtotal, tax, total}
+ */
+export function parseReceipt(text) {
+  const lines = String(text).split(/\r?\n/).map(l => l.replace(/\s+/g, " ").trim()).filter(Boolean);
+  const amountOf = s => money(s.replace(",", ".").replace(/[$\s]/g, ""));
+  let total = null, subtotal = null, tax = 0, date = null;
+  const items = [];
+  for (let i = 0; i < lines.length; i++) {
+    const l = lines[i], up = l.toUpperCase();
+    if (!date) {
+      const d = l.match(/\b(20\d{2})[-/.](\d{1,2})[-/.](\d{1,2})\b/) || l.match(/\b(\d{1,2})[-/.](\d{1,2})[-/.](20\d{2}|\d{2})\b/);
+      if (d) {
+        if (d[1].length === 4) date = `${d[1]}-${d[2].padStart(2, "0")}-${d[3].padStart(2, "0")}`;
+        else {
+          const y = d[3].length === 2 ? "20" + d[3] : d[3];
+          let a = +d[1], b = +d[2];                       // Canadian receipts mix MM/DD and DD/MM
+          if (a > 12) [a, b] = [b, a];
+          date = `${y}-${String(a).padStart(2, "0")}-${String(b).padStart(2, "0")}`;
+        }
+        if (isNaN(Date.parse(date))) date = null;
+      }
+    }
+    const m = l.match(PRICE_END);
+    if (!m) continue;
+    let amt = amountOf(m[2]);
+    if (m[3] || /^-/.test(m[2])) amt = -Math.abs(amt);
+    const label = m[1].trim();
+    if (/\bSUB ?-?TOTAL\b/i.test(up)) { subtotal = amt; continue; }
+    if (/\b(TOTAL|BALANCE DUE|AMOUNT DUE)\b/i.test(up) && !/SAVED|ITEMS/.test(up)) { if (total == null || amt > total) total = amt; continue; }
+    if (/\b(TAX|HST|GST|PST|QST)\b/i.test(up)) { tax += amt; continue; }
+    if (SKIP_LINE.test(up)) continue;
+    let name = label.replace(/^\d{6,}\s*/, "").replace(/\s\d{6,}\b/g, "").replace(/^[\d\s]+(?=[A-Za-z])/, "").trim();
+    if (/^\d+\s*@\s*\$?$/.test(label) || /^\d+\s*@$/.test(label)) {
+      // "2 @ 0.98" is just quantity detail; "2 @ 0.98 1.96" under an unpriced name line is that item's price
+      const prev = lines[i - 1];
+      const twoPrices = /\d[.,]\d{2}\D+\d[.,]\d{2}/.test(l);
+      if (twoPrices && prev && /[A-Za-z]{2,}/.test(prev) && !PRICE_END.test(prev) && !SKIP_LINE.test(prev)) name = prev;
+      else continue;
+    }
+    if (!/[A-Za-z]{2,}/.test(name)) {
+      // price on its own line: attach to the previous unpriced line
+      const prev = lines[i - 1];
+      if (prev && /[A-Za-z]{2,}/.test(prev) && !PRICE_END.test(prev) && !SKIP_LINE.test(prev)) name = prev;
+      else continue;
+    }
+    // discounts / coupons reduce the item above
+    if ((amt < 0 || /\b(DISC|DISCOUNT|COUPON|SAVINGS|ROLLBACK|PRICE ?MATCH|INSTANT SAV|MULTI)\b/i.test(name)) && items.length) {
+      items[items.length - 1].amount = Math.round((items[items.length - 1].amount - Math.abs(amt)) * 100) / 100;
+      continue;
+    }
+    if (amt <= 0) continue;
+    const q = name.match(/^(\d+)\s*[@xX]\s*/);
+    items.push({ name: name.replace(/^(\d+)\s*[@xX]\s*/, "").slice(0, 60), amount: amt, qty: q ? +q[1] : 1 });
+  }
+  const store = (lines.find(l => /[A-Za-z]{3,}/.test(l) && !/^(welcome|thank|receipt|store|tel|phone|www|http)/i.test(l)) || "")
+    .replace(/[^A-Za-z0-9&'.\- ]+/g, " ").replace(/\s+/g, " ").trim().slice(0, 40);
+  if (total == null && subtotal != null) total = Math.round((subtotal + tax) * 100) / 100;
+  return { store, date, items, subtotal, tax: Math.round(tax * 100) / 100, total };
+}
+
+// Item → spending bucket. Buckets are mapped to the user's own categories by the app.
+export const ITEM_BUCKETS = [
+  ["pet", /\b(CAT|CATS|KITTEN|KITTY|DOG|DOGS|PUPPY|PET|PETS|LITTER|PURINA|WHISKAS|FRISKIES|MEOW ?MIX|FANCY FEAST|IAMS|TEMPTATIONS|TIDY CATS|SHEBA|BLUE BUFFALO|PEDIGREE|MILK-BONE|KIBBLE|CATNIP|SCRATCH|ARM HAMMER CLUMP|FRESH STEP)\b/],
+  ["alcohol", /\b(BEER|WINE|VODKA|WHISKY|WHISKEY|RUM|GIN|TEQUILA|CIDER|SELTZER|LCBO|IPA|LAGER)\b/],
+  ["baby", /\b(DIAPER|DIAPERS|PAMPERS|HUGGIES|WIPES BABY|FORMULA|BABY)\b/],
+  ["pharmacy", /\b(TYLENOL|ADVIL|ASPIRIN|VITAMIN|VITAMINS|BANDAGE|BAND-AID|ALLERGY|REACTINE|CLARITIN|COUGH|COLD ?FX|MEDICINE|RX|PRESCRIPTION|IBUPROFEN|ACETAMINOPHEN|MULTIVIT|PROBIOTIC|THERMOMETER|CONTACT LENS|SOLUTION)\b/],
+  ["personal", /\b(SHAMPOO|CONDITIONER|SOAP|BODY ?WASH|DEODORANT|DEOD|TOOTHPASTE|TOOTHBRUSH|FLOSS|MOUTHWASH|RAZOR|SHAVE|LOTION|SUNSCREEN|MAKEUP|MASCARA|LIPSTICK|NAIL|COTTON|TAMPON|PADS|ALWAYS|TAMPAX|DOVE|OLAY|NIVEA|CERAVE|HAIR|COLGATE|CREST|GILLETTE|VENUS|Q-TIPS|SKIN)\b/],
+  ["household", /\b(PAPER TOWEL|TOWEL|TOILET|BATH TISSUE|TISSUE|KLEENEX|CHARMIN|BOUNTY|DETERGENT|TIDE|GAIN|DOWNY|BLEACH|CLOROX|LYSOL|CLEANER|DISH|DAWN|CASCADE|SPONGE|GARBAGE|TRASH|BAGS|ZIPLOC|FOIL|WRAP|BATTERY|BATTERIES|LIGHT ?BULB|BULB|FABRIC|SOFTENER|DRYER|WINDEX|SWIFFER|MOP|BROOM|CANDLE|AIR FRESH|FEBREZE|STORAGE|HANGER|PLATES|CUPS|NAPKIN|STRAW)\b/],
+  ["electronics", /\b(CABLE|CHARGER|USB|HDMI|HEADPHONE|EARBUD|AIRPODS|MOUSE|KEYBOARD|PHONE CASE|SCREEN PROTECTOR|SD CARD|FLASH DRIVE|SPEAKER|ADAPTER|POWER ?BANK|TV|MONITOR|LAPTOP|TABLET|IPAD|CONTROLLER)\b/],
+  ["clothing", /\b(SHIRT|T-?SHIRT|TEE|PANTS|JEANS|SHORTS|SOCKS|SOCK|UNDERWEAR|BRA|BOXER|DRESS|SKIRT|JACKET|COAT|HOODIE|SWEATER|LEGGING|HAT|CAP|GLOVES|SCARF|SHOES|SNEAKER|BOOTS|SANDAL|SLIPPER|PAJAMA|BELT)\b/],
+  ["office", /\b(PEN|PENS|PENCIL|NOTEBOOK|PAPER|BINDER|STAPLER|TAPE|ENVELOPE|MARKER|HIGHLIGHTER|PRINTER|INK|TONER|FOLDER|STICKY)\b/],
+  ["toys", /\b(LEGO|TOY|TOYS|PUZZLE|BOARD GAME|PLUSH|BARBIE|HOT WHEELS|NERF)\b/],
+  ["prepared", /\b(HOT FOOD|DELI MEAL|ROTISSERIE|SANDWICH|SUB|COMBO|MEAL|SUSHI|PIZZA SLICE|COFFEE|LATTE|CAPPUCCINO|ESPRESSO|TEA LATTE|SMOOTHIE|BUBBLE TEA|FRIES|BURGER|WRAP COMBO|DONUT|MUFFIN|CROISSANT)\b/],
+  ["grocery", /\b(CHIPS|CRISPS|DORITOS|LAYS|LAY'S|RUFFLES|PRINGLES|CHEETOS|TOSTITOS|POPCORN|PRETZEL|CRACKER|CRACKERS|COOKIE|COOKIES|OREO|CANDY|CHOCOLATE|CHOC|GUM|SNACK|BAR|BARS|GRANOLA|CEREAL|OATS|OATMEAL|BREAD|BAGEL|BUN|BUNS|TORTILLA|WRAPS|RICE|PASTA|NOODLE|NOODLES|RAMEN|SPAGHETTI|FLOUR|SUGAR|SALT|PEPPER|SPICE|OIL|OLIVE|BUTTER|MARG|MILK|2% |1% |SKIM|CREAM|CHEESE|CHS|YOGURT|YOGHURT|YOG|EGG|EGGS|LARGE EGGS|CHICKEN|CHKN|BEEF|PORK|HAM|BACON|TURKEY|SAUSAGE|SALAMI|FISH|SALMON|TUNA|SHRIMP|TOFU|BEAN|BEANS|LENTIL|CHICKPEA|HUMMUS|SOUP|SAUCE|KETCHUP|MUSTARD|MAYO|DRESSING|SALSA|JAM|PEANUT|NUTELLA|HONEY|SYRUP|COFFEE BEANS|GROUND COFFEE|K-CUP|TEA|JUICE|POP|SODA|COKE|COCA|PEPSI|SPRITE|GINGER ALE|WATER|SPARKLING|GATORADE|ENERGY|RED BULL|ICE CREAM|FROZEN|PIZZA|FRIES|NUGGETS|APPLE|APPLES|BANANA|BANANAS|ORANGE|ORANGES|GRAPE|GRAPES|BERRY|BERRIES|STRAWBERR|BLUEBERR|LEMON|LIME|AVOCADO|AVOCADOS|TOMATO|TOMATOES|POTATO|POTATOES|ONION|ONIONS|GARLIC|CARROT|CARROTS|LETTUCE|SALAD|SPINACH|CUCUMBER|PEPPERS|BROCCOLI|CORN|MUSHROOM|CELERY|CABBAGE|PRODUCE|ORGANIC|MEAT|DELI|BAKERY|DAIRY|GV|GREAT VALUE|PC |NO NAME|SELECTION|COMPLIMENTS)\b/],
+];
+
+export function itemBucket(name) {
+  const up = " " + String(name).toUpperCase().replace(/[^A-Z0-9%&'\- ]/g, " ") + " ";
+  const forms = [up, up.replace(/([A-Z]{3,})S\b/g, "$1"), up.replace(/([A-Z]{3,})ES\b/g, "$1")];
+  for (const [bucket, re] of ITEM_BUCKETS) if (forms.some(f => re.test(f))) return bucket;
+  return null;
+}
+export const itemKey = name => norm(name).replace(/[^a-z ]/g, " ").replace(/\b(ea|kg|lb|g|ml|l|pk|ct)\b/g, " ").replace(/\s+/g, " ").trim();
+
+
+/** Spread tax/fees (total minus item sum) over the items and group them into category splits. */
+export function buildSplits(items, total) {
+  const live = items.filter(i => i.amount > 0);
+  const sum = live.reduce((a, i) => a + i.amount, 0);
+  if (!sum) return [];
+  const factor = total && total > 0 ? total / sum : 1;
+  const groups = {};
+  for (const i of live) {
+    const k = (i.category || "Other") + "\u0001" + (i.sub || "");
+    (groups[k] ||= { category: i.category || "Other", sub: i.sub || "", amount: 0, items: [] });
+    groups[k].amount += i.amount * factor;
+    groups[k].items.push(i.name);
+  }
+  const out = Object.values(groups).map(g => ({ ...g, amount: Math.round(g.amount * 100) / 100 }));
+  const target = Math.round((total && total > 0 ? total : sum) * 100) / 100;
+  const diff = Math.round((target - out.reduce((a, g) => a + g.amount, 0)) * 100) / 100;
+  if (diff) { const big = out.reduce((a, g) => (g.amount > a.amount ? g : a)); big.amount = Math.round((big.amount + diff) * 100) / 100; }
+  return out.sort((a, b) => b.amount - a.amount);
 }
