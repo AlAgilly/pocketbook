@@ -78,14 +78,16 @@ async function doSync(manual) {
     S = await Store.sync(settings.sync, S);
     for (const f of inbox) await Store.deleteFile(settings.sync, f.path, f.sha).catch(e => console.warn(e));
     await Store.set("state", S);
-    settings.lastSync = Date.now(); await Store.set("settings", settings);
+    settings.lastSync = Date.now(); settings.lastError = ""; settings.lastCount = Object.values(S.txs).filter(t => !t.deleted).length;
+    await Store.set("settings", settings);
     st.textContent = "Synced " + new Date().toLocaleTimeString([], { hour: "numeric", minute: "2-digit" });
     if (added) toast(`${added} Apple Pay purchase${added > 1 ? "s" : ""} added`, 5000);
     else if (manual) toast("Synced with GitHub");
     render();
   } catch (e) {
     st.textContent = "Sync failed";
-    if (manual) toast(e.message, 6000); else console.warn(e);
+    settings.lastError = e.message + " (" + new Date().toLocaleString() + ")"; Store.set("settings", settings);
+    if (manual) toast(e.message, 6000); else { console.warn(e); toast("Sync failed: " + e.message, 6000); }
   }
 }
 
@@ -193,7 +195,8 @@ function overview(el) {
     el.innerHTML = `<div class="page-head"><h1>Overview</h1></div>
       <div class="card empty"><div class="big">📥</div><h2>No transactions yet</h2>
       <p>Import your bank statements (CSV or PDF) or a Money Manager export to get started.</p>
-      <a class="btn primary" href="#import">Import statements</a></div>`;
+      <a class="btn primary" href="#import">Import statements</a>${settings.sync ? ` <button class="btn" id="emptySync">Sync from GitHub</button>` : ""}</div>`;
+    if ($("#emptySync")) $("#emptySync").onclick = () => doSync(true);
     return;
   }
   const ms = months();
@@ -1194,7 +1197,9 @@ function settingsView(el) {
   <div class="stack">
     <section class="card">
       <h2>Sync between devices</h2>
-      ${sync ? `<div class="kv"><span class="muted">Repo</span><span>${esc(sync.repo)}</span><span class="muted">Last sync</span><span>${settings.lastSync ? new Date(settings.lastSync).toLocaleString() : "never"}</span></div>
+      ${sync ? `<div class="kv"><span class="muted">Repo</span><span>${esc(sync.repo)}</span><span class="muted">Last sync</span><span>${settings.lastSync ? new Date(settings.lastSync).toLocaleString() : "never"}</span>
+        <span class="muted">On this device</span><span>${live().length} transactions</span>
+        ${settings.lastError ? `<span class="muted">Last problem</span><span style="color:var(--bad)">${esc(settings.lastError)}</span>` : ""}</div>
         <div class="row-gap" style="margin-top:12px"><button class="btn primary" id="syncNow">Sync now</button><button class="btn" id="syncOff">Disconnect</button></div>`
       : `<p class="muted small">Your data lives on this device. To use the same data on your phone and computer, keep a copy in your own <b>private</b> GitHub repository:</p>
         <ol class="steps small">

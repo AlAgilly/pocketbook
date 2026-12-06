@@ -1,5 +1,5 @@
 // Offline cache. Bump CACHE when app files change.
-const CACHE = "pocketbook-v7";
+const CACHE = "pocketbook-v8";
 const ASSETS = ["./", "index.html", "styles.css", "app.js", "engine.js", "store.js", "manifest.webmanifest", "icons/icon.svg", "icons/icon-192.png", "icons/icon-512.png", "icons/icon-180.png"];
 const CDN = ["https://cdn.jsdelivr.net/", "https://cdn.sheetjs.com/"];
 
