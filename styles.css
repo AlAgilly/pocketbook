@@ -257,3 +257,15 @@ ol.steps { padding-left: 20px; margin: 6px 0; } ol.steps li { margin: 4px 0; }
 .banner > span:first-child { flex: 1 1 260px; }
 ol.steps.big li { margin: 8px 0; }
 .kbd { font-family: ui-monospace, Consolas, monospace; background: var(--surface-2); padding: 1px 6px; border-radius: 5px; font-size: 12.5px; overflow-wrap: anywhere; }
+
+.hbar .caret { display: inline-block; width: 14px; color: var(--text-3); font-size: 11px; }
+.hbar.open { background: var(--surface-2); }
+.hsub-list { display: grid; gap: 2px; margin: 0 0 8px 14px; padding-left: 8px; border-left: 2px solid var(--line); }
+.hsub .lab { font-size: 13px; color: var(--text-2); }
+.hsub .val { font-size: 13px; }
+.hsub .track { height: 10px; }
+.hsub-all { justify-self: start; }
+.chips { display: flex; flex-wrap: wrap; gap: 6px; margin-top: 6px; }
+.chip { border: 1px solid var(--line); background: var(--surface-2); border-radius: 99px; padding: 3px 10px; font-size: 12.5px; cursor: pointer; }
+.chip:hover { border-color: var(--text-3); }
+.chip.add { background: none; color: var(--accent); border-style: dashed; }

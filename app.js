@@ -36,7 +36,7 @@ const blankState = () => ({
 
 let S = blankState();
 let settings = { sync: null, lastSync: 0 };
-let ui = { month: null, filters: { q: "", month: "", account: "", category: "", type: "" }, limit: 150, pending: null, importTab: "new" };
+let ui = { month: null, filters: { q: "", month: "", account: "", category: "", sub: "", type: "" }, limit: 150, pending: null, importTab: "new" };
 
 const $ = (sel, el = document) => el.querySelector(sel);
 const $$ = (sel, el = document) => [...el.querySelectorAll(sel)];
@@ -113,6 +113,31 @@ function catOptions(type, selected) {
   const list = categoryList(type);
   if (selected && !list.some(c => c.name === selected)) list.push({ name: selected, subs: [] });
   return list.map(c => `<option ${c.name === selected ? "selected" : ""}>${esc(c.name)}</option>`).join("") + `<option value="__new">＋ New category…</option>`;
+}
+function catKey(type) { return type === E.INCOME ? "income" : "expense"; }
+function subsOf(type, cat) { return categoryList(type).find(c => c.name === cat)?.subs || []; }
+function subOptions(type, cat, selected) {
+  const subs = subsOf(type, cat);
+  if (selected && !subs.includes(selected)) subs.push(selected);
+  return `<option value="">${subs.length ? "— no subcategory —" : "— none yet —"}</option>`
+    + subs.map(x => `<option ${x === selected ? "selected" : ""}>${esc(x)}</option>`).join("")
+    + `<option value="__newsub">＋ New subcategory…</option>`;
+}
+function addSub(type, cat, name) {
+  const list = S.categories[catKey(type)];
+  let c = list.find(c => c.name === cat);
+  if (!c) list.push(c = { name: cat, subs: [] });
+  if (!c.subs.includes(name)) { c.subs.push(name); save({ categories: true }); }
+}
+/** handles the "New subcategory…" choice; returns the chosen value */
+function onSubSelect(sel, type, cat) {
+  if (sel.value !== "__newsub") return sel.value;
+  const name = prompt(`New subcategory of ${bare(cat) || cat}:`)?.trim();
+  if (!name) { sel.value = ""; return ""; }
+  addSub(type, cat, name);
+  sel.innerHTML = subOptions(type, cat, name);
+  sel.value = name;
+  return name;
 }
 function onCatSelect(sel, type) {
   if (sel.value !== "__new") return;
@@ -207,11 +232,21 @@ function overview(el) {
     </div>
     <div class="grid two">
       <div class="card"><h2>Spending by category</h2>
-        ${cats.length ? `<div class="hbar-list">${cats.map(([c, v]) => `
-          <div class="hbar" data-cat="${esc(c)}" data-tip="${esc(`<b>${esc(c)}</b><div class=row><span>Spent</span><span>${money(v.total)}</span></div><div class=row><span>Share</span><span>${Math.round((v.total / sum.spent) * 100)}%</span></div><div class=row><span>Transactions</span><span>${v.n}</span></div>`)}">
-            <div class="lab">${esc(c)}</div><div class="track"><div class="fill" style="width:${(v.total / maxCat) * 100}%"></div></div>
-            <div class="val">${fmt0.format(v.total)}</div></div>`).join("")}</div>
-          <div class="legend-note">Click a category to see its transactions. Transfers between your own accounts aren't counted.</div>`
+        ${cats.length ? `<div class="hbar-list">${cats.map(([c, v]) => {
+          const subs = Object.entries(v.subs).sort((a, b) => b[1].total - a[1].total);
+          const open = ui.openCat === c;
+          const hasSubs = subs.some(([k]) => k);
+          return `
+          <div class="hbar ${open ? "open" : ""}" data-cat="${esc(c)}" aria-expanded="${open}" data-tip="${esc(`<b>${esc(c)}</b><div class=row><span>Spent</span><span>${money(v.total)}</span></div><div class=row><span>Share</span><span>${Math.round((v.total / sum.spent) * 100)}%</span></div><div class=row><span>Transactions</span><span>${v.n}</span></div>${hasSubs ? `<div class=row><span>Subcategories</span><span>${subs.filter(([k]) => k).length}</span></div>` : ""}`)}">
+            <div class="lab"><span class="caret">${hasSubs ? (open ? "▾" : "▸") : ""}</span>${esc(c)}</div><div class="track"><div class="fill" style="width:${(v.total / maxCat) * 100}%"></div></div>
+            <div class="val">${fmt0.format(v.total)}</div></div>
+          ${open ? `<div class="hsub-list">${subs.map(([k, sv]) => `
+            <div class="hbar hsub" data-cat="${esc(c)}" data-sub="${esc(k)}" data-tip="${esc(`<b>${esc(k || "No subcategory")}</b><div class=row><span>Spent</span><span>${money(sv.total)}</span></div><div class=row><span>Of ${esc(bare(c))}</span><span>${Math.round((sv.total / v.total) * 100)}%</span></div><div class=row><span>Transactions</span><span>${sv.n}</span></div>`)}">
+              <div class="lab">${k ? esc(k) : '<span class="muted">No subcategory</span>'}</div><div class="track"><div class="fill" style="width:${(sv.total / v.total) * 100}%"></div></div>
+              <div class="val">${fmt0.format(sv.total)}</div></div>`).join("")}
+            <button class="btn small ghost hsub-all" data-all="${esc(c)}">See all ${esc(bare(c))} transactions →</button></div>` : ""}`;
+        }).join("")}</div>
+          <div class="legend-note">Click a category to break it into subcategories, then click one to see its transactions. Transfers between your own accounts aren't counted.</div>`
         : `<p class="muted">No spending this month.</p>`}
       </div>
       <div class="stack">
@@ -224,11 +259,18 @@ function overview(el) {
   bindBanners(el);
   $("#mPrev").onclick = () => { ui.month = ms[idx + 1]; render(); };
   $("#mNext").onclick = () => { ui.month = ms[idx - 1]; render(); };
+  const goTx = (cat, sub) => { ui.filters = { q: "", month: m, account: "", category: cat, sub: sub ?? "", type: "expense" }; location.hash = "transactions"; };
   $$(".hbar", el).forEach(h => {
-    h.onclick = () => { ui.filters = { q: "", month: m, account: "", category: h.dataset.cat, type: "expense" }; location.hash = "transactions"; };
+    h.onclick = () => {
+      if (h.classList.contains("hsub")) return goTx(h.dataset.cat, h.dataset.sub || "__none");
+      const subs = sum.byCat[h.dataset.cat]?.subs || {};
+      if (!Object.keys(subs).some(k => k)) return goTx(h.dataset.cat);
+      ui.openCat = ui.openCat === h.dataset.cat ? null : h.dataset.cat; render();
+    };
     bindTip(h, h.dataset.tip);
   });
-  $$(".merchant", el).forEach(h => (h.onclick = () => { ui.filters = { q: h.dataset.q, month: m, account: "", category: "", type: "" }; location.hash = "transactions"; }));
+  $$("[data-all]", el).forEach(b => (b.onclick = () => goTx(b.dataset.all)));
+  $$(".merchant", el).forEach(h => (h.onclick = () => { ui.filters = { q: h.dataset.q, month: m, account: "", category: "", sub: "", type: "" }; location.hash = "transactions"; }));
   drawTrend($("#trend"), series, m);
 }
 
@@ -284,6 +326,7 @@ function filtered() {
     (!f.month || t.date.startsWith(f.month)) &&
     (!f.account || t.account === f.account || t.toAccount === f.account) &&
     (!f.category || t.category === f.category) &&
+    (!f.category || !f.sub || (f.sub === "__none" ? !t.sub : t.sub === f.sub)) &&
     (!f.type || t.type === f.type) &&
     (!q || norm([t.note, t.raw, t.desc, t.category, t.sub, t.account, t.toAccount, t.amount.toFixed(2)].join(" ")).includes(q))
   ).sort((a, b) => b.date.localeCompare(a.date) || (b.updatedAt || 0) - (a.updatedAt || 0));
@@ -300,13 +343,19 @@ function transactions(el) {
       <select id="fm" aria-label="Month"><option value="">All months</option>${months().map(m => `<option value="${m}" ${m === f.month ? "selected" : ""}>${monthName(m)}</option>`).join("")}</select>
       <select id="fa" aria-label="Account"><option value="">All accounts</option>${accountList().map(a => `<option ${a === f.account ? "selected" : ""}>${esc(a)}</option>`).join("")}</select>
       <select id="fc" aria-label="Category"><option value="">All categories</option>${allCats.map(c => `<option ${c === f.category ? "selected" : ""}>${esc(c)}</option>`).join("")}</select>
+      ${f.category ? (() => {
+        const subs = [...new Set(live().filter(t => t.category === f.category && t.sub).map(t => t.sub))].sort();
+        return subs.length ? `<select id="fs" aria-label="Subcategory"><option value="">All subcategories</option>${subs.map(x => `<option ${x === f.sub ? "selected" : ""}>${esc(x)}</option>`).join("")}<option value="__none" ${f.sub === "__none" ? "selected" : ""}>No subcategory</option></select>` : "";
+      })() : ""}
       <select id="ft" aria-label="Type"><option value="">All types</option>${[["expense", "Spending"], ["income", "Income"], ["transfer", "Transfers"]].map(([v, l]) => `<option value="${v}" ${v === f.type ? "selected" : ""}>${l}</option>`).join("")}</select>
     </div>
     <div id="txSummary" class="muted small" style="margin:-6px 4px 4px"></div>
     <div id="txList"></div>`;
   const upd = () => { ui.limit = 150; drawList(); };
   $("#fq").oninput = e => { f.q = e.target.value; upd(); };
-  for (const [id, k] of [["fm", "month"], ["fa", "account"], ["fc", "category"], ["ft", "type"]]) $("#" + id).onchange = e => { f[k] = e.target.value; upd(); };
+  for (const [id, k] of [["fm", "month"], ["fa", "account"], ["ft", "type"]]) $("#" + id).onchange = e => { f[k] = e.target.value; upd(); };
+  $("#fc").onchange = e => { f.category = e.target.value; f.sub = ""; transactions(el); };
+  if ($("#fs")) $("#fs").onchange = e => { f.sub = e.target.value; upd(); };
   $("#addTx").onclick = () => openEdit(null);
   drawList();
 }
@@ -354,10 +403,9 @@ function openEdit(t, onDone) {
     </div>
     <datalist id="acctList">${accts.map(a => `<option value="${esc(a)}">`).join("")}</datalist>
     <div class="two" id="subRow">
-      <label class="field">Subcategory<input type="text" name="sub" list="subList" value="${esc(t.sub)}"></label>
+      <label class="field">Subcategory<select name="sub"></select></label>
       <label class="field">Name / store<input type="text" name="note" value="${esc(t.note)}"></label>
     </div>
-    <datalist id="subList"></datalist>
     <label class="field">Note<input type="text" name="desc" value="${esc(t.desc)}" placeholder="optional"></label>
     <div id="applyWrap" class="stack" style="gap:6px">
       ${sameMerchant.length ? `<label class="check"><input type="checkbox" name="applyAll"> Also set the category on ${sameMerchant.length} other “${esc(t.note)}” transaction${sameMerchant.length > 1 ? "s" : ""}</label>` : ""}
@@ -377,9 +425,11 @@ function openEdit(t, onDone) {
     fillSubs();
   };
   const fillSubs = () => {
-    const c = categoryList(type).find(c => c.name === form.category.value);
-    $("#subList").innerHTML = (c?.subs || []).map(s => `<option value="${esc(s)}">`).join("");
+    const keep = t.type === type && form.category.value === t.category ? t.sub : "";
+    form.sub.innerHTML = subOptions(type, form.category.value, keep);
+    form.sub.value = keep || "";
   };
+  form.sub.onchange = () => onSubSelect(form.sub, type, form.category.value);
   const applyType = () => {
     const tr = type === E.TRANSFER;
     $("#toWrap").hidden = !tr; $("#catWrap").hidden = tr; $("#subRow").querySelector("label").hidden = tr;
@@ -402,7 +452,7 @@ function openEdit(t, onDone) {
     const ch = {
       type, amount: Math.round(amt * 100) / 100, date: fd.get("date"), account: fd.get("account").trim(),
       toAccount: type === E.TRANSFER ? fd.get("toAccount").trim() : "",
-      category: type === E.TRANSFER ? "" : fd.get("category"), sub: type === E.TRANSFER ? "" : (fd.get("sub") || "").trim(),
+      category: type === E.TRANSFER ? "" : fd.get("category"), sub: type === E.TRANSFER || fd.get("sub") === "__newsub" ? "" : (fd.get("sub") || "").trim(),
       note: fd.get("note").trim(), desc: fd.get("desc").trim(), review: "",
     };
     const base = isNew ? t : S.txs[t.id];
@@ -454,6 +504,9 @@ function review(el) {
         ${t.type === E.TRANSFER ? `<div class="rv-row"><button class="btn small" data-act="edit">Fix transfer…</button><button class="btn small" data-act="ok">It's fine</button></div>` : `
         <div class="rv-row">
           <select data-f="category" aria-label="Category">${catOptions(t.type, t.category)}</select>
+          <select data-f="sub" aria-label="Subcategory">${subOptions(t.type, t.category, t.sub)}</select>
+        </div>
+        <div class="rv-row">
           <input type="text" data-f="note" value="${esc(t.note)}" aria-label="Name / store" placeholder="Name / store">
         </div>
         <div class="rv-row">
@@ -465,12 +518,13 @@ function review(el) {
       </div>`).join("") + ((g ? groups[g] : list).length > 60 ? `<p class="muted small" style="text-align:center">Showing 60 — the rest appear as you clear these.</p>` : "");
     $$(".rv", $("#rvList")).forEach(card => {
       const t = S.txs[card.dataset.id];
-      const sel = $("select", card);
-      if (sel) sel.onchange = () => onCatSelect(sel, t.type);
+      const sel = $("[data-f=category]", card), subSel = $("[data-f=sub]", card);
+      if (sel) sel.onchange = () => { onCatSelect(sel, t.type); subSel.innerHTML = subOptions(t.type, sel.value, ""); };
+      if (subSel) subSel.onchange = () => onSubSelect(subSel, t.type, sel.value);
       $$("[data-act]", card).forEach(b => b.onclick = () => {
         if (b.dataset.act === "edit") return openEdit(t);
         const ch = { review: "" };
-        if (sel) { ch.category = sel.value; ch.note = $("[data-f=note]", card).value.trim() || t.note; if (ch.category !== t.category) ch.sub = ""; }
+        if (sel) { ch.category = sel.value; ch.sub = subSel.value === "__newsub" ? "" : subSel.value; ch.note = $("[data-f=note]", card).value.trim() || t.note; }
         if ($("[data-f=remember]", card)?.checked) { rememberRule(t.raw, { ...t, ...ch }); save({ rules: true }); }
         touch(t, ch); save();
         card.style.transition = "opacity .2s"; card.style.opacity = 0;
@@ -622,7 +676,7 @@ function drawImport() {
           <td class="num" style="white-space:nowrap">${t.date}</td>
           <td class="small">${esc(t.type === E.TRANSFER ? (t.account || "?") + " → " + (t.toAccount || "?") : t.account)}</td>
           <td>${t.review && t.status === "new" ? '<span class="flag"></span>' : ""}${esc(txTitle(t))}<div class="raw">${esc(t.status === "new" ? t.raw || t.desc : t.status === "exists" ? "matches " + (t.match || "") : t.status === "dup" ? "already imported" : t.review)}</div></td>
-          <td>${t.type === E.TRANSFER ? '<span class="muted small">Transfer</span>' : t.status === "new" ? `<select data-cat="${i}">${catOptions(t.type, t.category)}</select>` : esc(t.category)}</td>
+          <td>${t.type === E.TRANSFER ? '<span class="muted small">Transfer</span>' : t.status === "new" ? `<select data-cat="${i}">${catOptions(t.type, t.category)}</select><select data-sub="${i}" style="margin-top:4px">${subOptions(t.type, t.category, t.sub)}</select>` : esc(t.category) + (t.sub ? ` <span class="muted small">· ${esc(t.sub)}</span>` : "")}</td>
           <td class="r num" style="white-space:nowrap">${t.type === E.INCOME ? "+" : t.type === E.EXPENSE ? "−" : ""}${money(t.amount)}</td></tr>`;
       }).join("")}</tbody></table>
       ${rows.length > 500 ? `<p class="muted small" style="padding:8px 12px">Showing first 500 of ${rows.length}.</p>` : ""}
@@ -640,6 +694,11 @@ function drawImport() {
     const t = p.txs[+s.dataset.cat];
     onCatSelect(s, t.type);
     t.category = s.value; t.sub = ""; t.review = "";
+    $(`[data-sub="${s.dataset.cat}"]`, box).innerHTML = subOptions(t.type, t.category, "");
+  });
+  $$("[data-sub]", box).forEach(s => s.onchange = () => {
+    const t = p.txs[+s.dataset.sub];
+    t.sub = onSubSelect(s, t.type, t.category);
   });
   if ($("#impCancel")) $("#impCancel").onclick = () => { ui.pending = null; render(); };
   if ($("#impGo")) $("#impGo").onclick = () => {
@@ -806,6 +865,11 @@ function addWalletItems(inbox) {
 }
 
 // =================================================================== settings
+function subCount(t, cat, sub) {
+  const type = t === "Income" ? E.INCOME : E.EXPENSE;
+  let n = 0; for (const x of live()) if (x.type === type && x.category === cat && x.sub === sub) n++;
+  return n;
+}
 function settingsView(el) {
   const sync = settings.sync;
   const accts = accountList();
@@ -882,9 +946,12 @@ function settingsView(el) {
       <div class="table-wrap"><table><tbody>${accts.map(a => `<tr><td>${esc(a)}</td><td class="r muted small">${counts[a] || 0}</td><td class="r"><button class="btn small" data-ren-acct="${esc(a)}">Rename</button></td></tr>`).join("")}</tbody></table></div>
     </details>
 
-    <details class="card"><summary>Categories (${cats.length})</summary>
-      <p class="muted small">Rename to fix or merge categories everywhere. Add one with ＋ New category in any category menu.</p>
-      <div class="table-wrap"><table><tbody>${cats.map(c => `<tr><td>${esc(c.name)}</td><td class="muted small">${c.t}</td><td class="r muted small">${c.n}</td><td class="r"><button class="btn small" data-ren-cat="${esc(c.name)}" data-t="${c.t}">Rename</button></td></tr>`).join("")}</tbody></table></div>
+    <details class="card" id="catBox"><summary>Categories (${cats.length})</summary>
+      <p class="muted small">Rename to fix or merge categories everywhere. Tap a subcategory to rename or remove it. Add a category with ＋ New category in any category menu.</p>
+      <div class="table-wrap"><table><tbody>${cats.map(c => `<tr><td><div>${esc(c.name)} <span class="muted small">· ${c.t} · ${c.n}</span></div>
+        <div class="chips">${c.subs.map(x => `<button class="chip" data-sub-edit="${esc(x)}" data-cat="${esc(c.name)}" data-t="${c.t}">${esc(x)} <span class="muted">${subCount(c.t, c.name, x)}</span></button>`).join("")}
+        <button class="chip add" data-sub-add="${esc(c.name)}" data-t="${c.t}">＋ Subcategory</button></div></td>
+        <td class="r" style="vertical-align:top"><button class="btn small" data-ren-cat="${esc(c.name)}" data-t="${c.t}">Rename</button></td></tr>`).join("")}</tbody></table></div>
     </details>
 
     <details class="card" id="rulesBox"><summary>Auto-categorize rules (${mr.length} stores)</summary>
@@ -948,6 +1015,26 @@ function settingsView(el) {
     for (const [k, v] of Object.entries(S.rules.accounts || {})) if (v === old) S.rules.accounts[k] = nu;
     S.rules.account_aliases = { ...(S.rules.account_aliases || {}), [old]: nu };
     save({ rules: true }); render(); toast("Renamed");
+  });
+  $$("[data-sub-add]").forEach(b => b.onclick = () => {
+    const type = b.dataset.t === "Income" ? E.INCOME : E.EXPENSE, cat = b.dataset.subAdd;
+    const name = prompt(`New subcategory of ${bare(cat) || cat}:`)?.trim();
+    if (!name) return;
+    addSub(type, cat, name); render(); $("#catBox").open = true; toast("Added");
+  });
+  $$("[data-sub-edit]").forEach(b => b.onclick = () => {
+    const type = b.dataset.t === "Income" ? E.INCOME : E.EXPENSE, cat = b.dataset.cat, old = b.dataset.subEdit;
+    const nu = prompt(`Rename “${old}” (in ${bare(cat)}). Clear the box to remove it — its transactions keep the category but lose the subcategory.`, old);
+    if (nu === null) return;
+    const name = nu.trim();
+    if (name === old) return;
+    let n = 0;
+    for (const t of live()) if (t.type === type && t.category === cat && t.sub === old) { touch(t, { sub: name }); n++; }
+    const c = S.categories[catKey(type)].find(c => c.name === cat);
+    if (c) { c.subs = c.subs.filter(x => x !== old); if (name && !c.subs.includes(name)) c.subs.push(name); }
+    for (const r of [...(S.rules.merchant_rules || []), ...(S.rules.bank_rules || [])]) if (r.category === cat && r.sub === old) r.sub = name;
+    save({ rules: true, categories: true }); render(); $("#catBox").open = true;
+    toast(name ? `Renamed on ${n} transaction${n === 1 ? "" : "s"}` : `Removed from ${n} transaction${n === 1 ? "" : "s"}`);
   });
   $$("[data-ren-cat]").forEach(b => b.onclick = () => {
     const old = b.dataset.renCat, nu = prompt(`Rename category “${old}” to:`, old)?.trim();

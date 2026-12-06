@@ -624,7 +624,13 @@ export function summarize(txs, month) {
   const byCat = {};
   for (const t of txs) {
     if (t.deleted || t.date.slice(0, 7) !== month) continue;
-    if (t.type === EXPENSE) { spent += t.amount; (byCat[t.category || "Other"] ||= { total: 0, n: 0 }); byCat[t.category || "Other"].total += t.amount; byCat[t.category || "Other"].n++; }
+    if (t.type === EXPENSE) {
+      spent += t.amount;
+      const c = (byCat[t.category || "Other"] ||= { total: 0, n: 0, subs: {} });
+      c.total += t.amount; c.n++;
+      const sc = (c.subs[t.sub || ""] ||= { total: 0, n: 0 });
+      sc.total += t.amount; sc.n++;
+    }
     else if (t.type === INCOME) income += t.amount;
   }
   return { spent, income, net: income - spent, byCat };
