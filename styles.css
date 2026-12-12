@@ -263,3 +263,7 @@ details.group > summary::after { content: ""; }
 .stack-btns .btn { justify-content: flex-start; white-space: normal; text-align: left; }
 .check { display: flex; align-items: center; gap: 8px; color: var(--text-2); }
 .check input { width: 18px; height: 18px; accent-color: var(--accent); }
+.left-amt { color: var(--accent); font-weight: 650; }
+.bar.mid span { background: var(--warn); }
+.bar.low span { background: var(--bad); }
+.bar.big { height: 10px; margin: 8px 0 2px; }

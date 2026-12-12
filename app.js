@@ -225,17 +225,18 @@ function rowHTML(a) {
   const inst = INST[a.inst] || INST.other;
   const owed = a.balance != null && a.balance < 0 ? -a.balance : 0;
   const limit = a.type === "credit" && a.limit ? a.limit : 0;
-  const pct = limit ? Math.min(100, Math.round((owed / limit) * 100)) : 0;
+  const left = limit ? Math.max(0, limit - owed) : 0;
+  const pct = limit ? Math.round((left / limit) * 100) : 0;            // share of the limit still free to spend
   const sub = a.note || [inst.name, a.balance == null ? "balance not set" : `as of ${dateText(a.asOf)}`].join(" · ");
   return `<button class="row" data-acct="${a.id}">
     <span class="row-ico">${icon(a.type)}</span>
     <span class="row-main">
       <span class="row-name">${esc(a.name)}${missing ? `<span class="dot" title="${missing} statement${missing > 1 ? "s" : ""} missing"></span>` : ""}</span>
-      <span class="row-sub">${limit ? `${amt(owed)} / ${amt(limit)}` : esc(sub)}</span>
-      ${limit ? `<span class="bar"><span style="width:${pct}%"></span></span>` : ""}
+      <span class="row-sub">${limit ? `<b class="left-amt">${amt(left)}</b> left to spend of ${amt(limit)}` : esc(sub)}</span>
+      ${limit ? `<span class="bar ${pct < 10 ? "low" : pct < 25 ? "mid" : ""}"><span style="width:${pct}%"></span></span>` : ""}
     </span>
     <span class="row-r"><span class="row-amt num ${a.balance < 0 ? "neg" : ""}">${a.balance == null ? `<span class="muted">—</span>` : a.type === "credit" ? amt(owed) : amt(a.balance)}</span>
-      ${limit ? `<span class="muted small">${pct}%</span>` : ""}</span>
+      ${limit ? `<span class="muted small">owed · ${pct}% left</span>` : ""}</span>
     <svg class="chev-r" viewBox="0 0 24 24"><path d="M9 6l6 6-6 6"/></svg>
   </button>`;
 }
@@ -284,6 +285,9 @@ function accountPage(el) {
       <span class="muted small">${a.type === "credit" ? "Owed" : "Balance"}</span>
       <span class="num big ${a.balance < 0 && a.type !== "credit" ? "neg" : ""}">${a.balance == null ? "Set balance" : a.type === "credit" ? amt(-a.balance) : amt(a.balance)}</span>
       <span class="muted small">${a.balance == null ? "tap to enter it" : (a.balanceSource === "manual" ? "updated " : "from statement, ") + dateText(a.asOf) + " · tap to update"}</span>
+      ${a.type === "credit" && a.limit && a.balance != null ? (() => { const left = Math.max(0, a.limit + Math.min(0, a.balance)), pct = Math.round(left / a.limit * 100);
+        return `<span class="bar big ${pct < 10 ? "low" : pct < 25 ? "mid" : ""}"><span style="width:${pct}%"></span></span>
+          <span class="small"><b class="left-amt">${amt(left)}</b> left to spend of your ${amt(a.limit)} limit</span>`; })() : ""}
     </button>
 
     <section class="group">
