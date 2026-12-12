@@ -109,7 +109,7 @@ function periods(a) {
 const periodText = (a, p) => a.cadence === "yearly" ? yearLabel(a, p) : monthText(p);
 
 // ------------------------------------------------------------------ router
-const views = { overview: el => overviewView(el), transactions: emptyView("Transactions"), accounts: accountsView, projection: el => projectionView(el), acct: accountPage };
+const views = { overview: el => overviewView(el), transactions: el => transactionsView(el), accounts: accountsView, projection: el => projectionView(el), acct: accountPage };
 const titles = { overview: "Overview", transactions: "Transactions", accounts: "Accounts", projection: "Projection", acct: "Account" };
 function current() {
   const h = location.hash.slice(1);
@@ -187,6 +187,7 @@ function accountsView(el) {
     </section>
     <div class="actions">
       <button class="action" id="aAdd"><svg viewBox="0 0 24 24"><path d="M12 5v14M5 12h14"/></svg><span>Add Account</span></button>
+      <button class="action" id="aFiles"><svg viewBox="0 0 24 24"><path d="M12 15V3m-5 5l5-5 5 5M4 15v4a2 2 0 002 2h12a2 2 0 002-2v-4"/></svg><span>Add Statements</span></button>
       <button class="action" id="aTransfer"><svg viewBox="0 0 24 24"><path d="M4 8h14l-3-3M20 16H6l3 3"/></svg><span>Transfer</span></button>
       <button class="action" id="aUpdate"><svg viewBox="0 0 24 24"><path d="M4 20h4L19 9l-4-4L4 16zM14 6l4 4"/></svg><span>Update Balance</span></button>
       <button class="action" id="aManage"><svg viewBox="0 0 24 24"><circle cx="12" cy="12" r="3"/><path d="M12 2v3m0 14v3M2 12h3m14 0h3M4.9 4.9l2.1 2.1m10 10l2.1 2.1M4.9 19.1L7 17m10-10l2.1-2.1"/></svg><span>Manage</span></button>
@@ -209,6 +210,7 @@ function accountsView(el) {
   $("#aTransfer").onclick = openTransfer;
   $("#aUpdate").onclick = openUpdate;
   $("#aManage").onclick = openManage;
+  if ($("#aFiles")) $("#aFiles").onclick = pickStatements;
   $("#eye").onclick = () => { localStorage.setItem("pb-hide", hidden() ? "0" : "1"); render(); };
   if ($("#emptySync")) $("#emptySync").onclick = () => (settings.sync ? doSync(true) : openSync());
   $$("[data-group]", el).forEach(b => b.onclick = () => {
@@ -629,6 +631,8 @@ function openManage() {
     <div class="dlg-head"><h2>Manage</h2><button class="icon-btn" value="cancel" formnovalidate aria-label="Close">✕</button></div>
     <div class="manage">${list.map(a => `<div class="m-row"><span class="row-ico">${icon(a.type)}</span><span class="m-name">${esc(a.name)}<br><span class="muted small">${TYPES[a.type]?.label}${a.hidden ? " · hidden" : ""}</span></span>
       <button type="button" class="btn small ghost" data-hide="${a.id}">${a.hidden ? "Show" : "Hide"}</button><button type="button" class="btn small" data-medit="${a.id}">Edit</button></div>`).join("")}</div>
+    ${canWatch ? `<div class="m-sync"><div><b>Statements folder</b><div class="muted small">${settings.folderName ? `Watching “${esc(settings.folderName)}” — new statements are added when you open the app${settings.folderScan ? ` · checked ${new Date(settings.folderScan).toLocaleString([], { month: "short", day: "numeric", hour: "numeric", minute: "2-digit" })}` : ""}` : "Pick the folder you save statements to; new ones are added automatically when you open Pocketbook on this computer."}</div></div>
+      <div class="row-gap">${settings.folderName ? `<button type="button" class="btn small" id="mScan">Check now</button>` : ""}<button type="button" class="btn small ghost" id="mFolder">${settings.folderName ? "Change" : "Choose folder"}</button></div></div>` : ""}
     <div class="m-sync"><div><b>Sync between devices</b><div class="muted small">${esc(syncStatus())}${settings.sync ? ` · ${esc(settings.sync.repo)}` : ""}</div></div>
       <div class="row-gap">${settings.sync ? `<button type="button" class="btn small" id="mSyncNow">Sync now</button>` : ""}<button type="button" class="btn small ghost" id="mSync">${settings.sync ? "Settings" : "Set up"}</button></div></div>
     <div class="dlg-foot"><button class="btn primary" value="cancel" formnovalidate>Done</button></div></form>`);
@@ -636,6 +640,8 @@ function openManage() {
   $$("[data-medit]", form).forEach(b => b.onclick = () => openAccount(S.accounts[b.dataset.medit]));
   if ($("#mSyncNow")) $("#mSyncNow").onclick = () => { $("#dlg").close(); doSync(true); };
   $("#mSync").onclick = openSync;
+  if ($("#mFolder")) $("#mFolder").onclick = () => { $("#dlg").close(); chooseFolder(); };
+  if ($("#mScan")) $("#mScan").onclick = () => { $("#dlg").close(); scanFolder(true); };
 }
 
 // ------------------------------------------------------------------ statement files
@@ -686,20 +692,20 @@ function csvInfo(text) {
 }
 const slug = s => String(s).toLowerCase().replace(/\.[a-z0-9]+$/, "").replace(/[^a-z0-9]+/g, "-").replace(/^-|-$/g, "").slice(0, 60) || "statement";
 
-async function uploadStatement(a, p, file) {
+async function uploadStatement(a, p, file, pre = {}) {
   const ext = (file.name.match(/\.([a-z0-9]+)$/i) || [])[1]?.toLowerCase() || "";
-  const kind = ext === "pdf" ? "pdf" : ext === "csv" ? "csv" : /^(png|jpe?g)$/.test(ext) ? "image" : "other";
-  let [from, to] = periodRange(a, p);
-  const buf = await file.arrayBuffer();
+  const kind = pre.kind || (ext === "pdf" ? "pdf" : ext === "csv" ? "csv" : /^(png|jpe?g)$/.test(ext) ? "image" : "other");
+  let [from, to] = p ? periodRange(a, p) : [today(), today()];
+  const buf = pre.buf || await file.arrayBuffer();
   if (kind === "csv") { const info = csvInfo(new TextDecoder().decode(buf)); if (info.from) { from = info.from; to = info.to; } }
-  const fid = "f" + Date.now().toString(36);
-  const path = `statements/${a.id}/${from}_${to}_${slug(file.name)}${ext ? "." + ext : ""}`;
-  toast("Uploading…", 60000);
+  const fid = "f" + Date.now().toString(36) + Math.random().toString(36).slice(2, 5);
+  if (!pre.quiet) toast("Uploading…", 60000);
   try {
     // read the statement itself: its real dates, balance and transactions
-    let parsed = null;
-    try { parsed = await readStatement(kind, buf, file.name); } catch (e) { console.warn(e); }
+    let parsed = pre.parsed || null;
+    if (!parsed) try { parsed = await readStatement(kind, buf, file.name); } catch (e) { console.warn(e); }
     if (parsed?.from) { from = parsed.from; to = parsed.to; }
+    const path = `statements/${a.id}/${from}_${to}_${slug(file.name)}${ext ? "." + ext : ""}`;
     await Store.putFile(settings.sync, path, buf);
     const have = { ...(a.have || {}) };
     if (p) have[p] = true;
@@ -719,10 +725,11 @@ async function uploadStatement(a, p, file) {
       }
       if (parsed.limit && a.type === "credit") ch.limit = parsed.limit;
     }
-    touch(a, ch);
+    touch(S.accounts[a.id] || a, ch);
+    if (pre.quiet) return;
     toast(settings.sync ? "Uploaded — it's on all your devices" : "Saved on this device (turn on sync to see it everywhere)", 5000);
     refresh();
-  } catch (e) { toast(e.message, 7000); }
+  } catch (e) { if (pre.quiet) throw e; toast(e.message, 7000); }
 }
 
 /** text items of a PDF, or the text of a CSV, run through the statement readers */
@@ -963,6 +970,26 @@ function forecast(days = 60) {
   const stale = new Set(list.filter(a => asOf[a.id] < addDaysISO(t0, -3)).map(a => a.id));
   return { series, events: out, start: t0, end, stale, list };
 }
+/** merge the two sides of a move between your accounts (same day, same amount, opposite ways) into one item */
+function pairEvents(evs) {
+  const used = new Set(), out = [];
+  for (let i = 0; i < evs.length; i++) {
+    if (used.has(i)) continue;
+    const e = evs[i];
+    let j = -1;
+    for (let k = i + 1; k < evs.length && evs[k].date === e.date; k++)
+      if (!used.has(k) && evs[k].id !== e.id && Math.abs(evs[k].amt + e.amt) < 0.005 && (!e.other || e.other === evs[k].id)) { j = k; break; }
+    if (j < 0) { out.push(e); continue; }
+    used.add(j);
+    const from = e.amt < 0 ? e : evs[j], to = e.amt < 0 ? evs[j] : e;
+    out.push({ date: e.date, pair: true, from: from.id, to: to.id, amt: Math.abs(e.amt), afterFrom: from.after, afterTo: to.after, kind: from.kind, name: from.kind === "mine" ? from.name : "Transfer" });
+  }
+  return out;
+}
+const pairRow = (e, withDate) => `<div class="tx ${withDate ? "" : "no-date"}">${withDate ? `<span class="tx-date num">${dateText(e.date)}</span>` : ""}
+  <span class="tx-main"><span class="tx-name">${e.name === "Transfer" ? "" : esc(e.name) + " · "}${esc(displayName(S.accounts[e.from]))} → ${esc(displayName(S.accounts[e.to]))}</span>
+  <span class="tx-raw">then ${esc(displayName(S.accounts[e.from]))} ${amt(e.afterFrom)} · ${esc(displayName(S.accounts[e.to]))} ${amt(e.afterTo)}${e.kind === "mine" ? " · added by you" : ""}</span></span>
+  <span class="tx-amt num tr">⇄ ${hidden() ? "••••" : fmt.format(e.amt)}</span></div>`;
 const cashIds = () => accounts().filter(a => !a.hidden && a.type === "bank" && a.balance != null).map(a => a.id);
 function totalSeries(fc, ids) {
   const len = Math.max(0, ...ids.map(id => fc.series[id]?.length || 0));
@@ -1022,6 +1049,7 @@ function projectionView(el) {
   const sel = opts.some(o => o.id === ui.projSel) ? ui.projSel : "__cash";
   const pts = sel === "__cash" ? totalSeries(fc, cash) : fc.series[sel] || [];
   const evs = fc.events.filter(e => e.date >= fc.start && (sel === "__cash" ? cash.includes(e.id) && !(e.other && cash.includes(e.other)) : e.id === sel));
+  const shown = sel === "__cash" ? pairEvents(fc.events.filter(e => e.date >= fc.start && cash.includes(e.id))) : evs;
   const low = pts.reduce((m, p) => (p.v < m.v ? p : m), pts[0] || { v: 0, d: fc.start });
   const warns = [];
   for (const a of fc.list) {
@@ -1040,10 +1068,10 @@ function projectionView(el) {
       ${sel === "__cash" && cash.some(id => fc.stale.has(id)) ? `<p class="muted small" style="margin:6px 0 0">Includes estimates for ${cash.filter(id => fc.stale.has(id)).map(id => esc(displayName(S.accounts[id]))).join(", ")} (older balances).</p>` : ""}
     </section>
     <section class="group">
-      <div class="group-head static"><span>What's coming</span><span class="muted small">${evs.length} item${evs.length === 1 ? "" : "s"}</span></div>
-      <div class="tx-list">${evs.length ? Object.entries(evs.reduce((g, e) => ((g[e.date] ||= []).push(e), g), {})).map(([d, list]) => `
+      <div class="group-head static"><span>What's coming</span><span class="muted small">${shown.length} item${shown.length === 1 ? "" : "s"}</span></div>
+      <div class="tx-list">${shown.length ? Object.entries(shown.reduce((g, e) => ((g[e.date] ||= []).push(e), g), {})).map(([d, list]) => `
         <div class="tx-month"><span>${shortDay(d)}</span></div>
-        ${list.map(e => `<div class="tx no-date">
+        ${list.map(e => e.pair ? pairRow(e) : `<div class="tx no-date">
           <span class="tx-main"><span class="tx-name">${esc(e.name)}</span><span class="tx-raw">${esc(displayName(S.accounts[e.id]))} · then ${amt(e.after)}${e.kind === "mine" ? " · added by you" : ""}</span></span>
           <span class="tx-amt num ${e.amt > 0 ? "pos" : ""}">${signedAmt(e.amt)}</span></div>`).join("")}`).join("")
         : `<p class="muted small" style="padding:0 14px 12px">Nothing scheduled — add recurring payments on an account's page.</p>`}</div>
@@ -1112,7 +1140,7 @@ function overviewView(el) {
   const owed = list.filter(a => a.type === "credit" && a.balance < 0).reduce((s, a) => s - a.balance, 0);
   const net = list.filter(a => a.balance != null).reduce((s, a) => s + a.balance, 0);
   const win = fc.events.filter(e => e.date >= fc.start && e.date <= addDaysISO(fc.start, 14));
-  const soon = win.filter(e => !(e.other && e.amt > 0) && !(e.kind === "found" && e.amt > 0 && /^Transfer from/i.test(e.name) && win.some(x => x.date === e.date && x.id !== e.id && Math.abs(x.amt + e.amt) < 0.005))).slice(0, 12);
+  const soon = pairEvents(win).slice(0, 12);
 
   const months = dataMonths();
   if (!ui.ovMonth || !months.includes(ui.ovMonth)) ui.ovMonth = months[0] === today().slice(0, 7) && months[1] ? months[1] : months[0];
@@ -1146,7 +1174,7 @@ function overviewView(el) {
     <div class="tiles">
       <div class="tile"><div class="label">Net worth</div><div class="value num">${amt(net)}</div></div>
       <div class="tile"><div class="label">Owed on cards</div><div class="value num">${amt(owed)}</div></div>
-      <div class="tile"><div class="label">Due next 14 days</div><div class="value num">${amt(-soon.filter(e => e.amt < 0).reduce((s, e) => s + e.amt, 0))}</div></div>
+      <div class="tile"><div class="label">Leaving your bank, 14 days</div><div class="value num">${amt(pairEvents(win).reduce((t, e) => t + (e.pair ? (cash.includes(e.from) && !cash.includes(e.to) ? e.amt : 0) : (cash.includes(e.id) && e.amt < 0 ? -e.amt : 0)), 0))}</div></div>
       <div class="tile"><div class="label">Needs attention</div><div class="value num">${alerts.filter(x => x.sev !== "info").length}</div></div>
     </div>
 
@@ -1167,7 +1195,7 @@ function overviewView(el) {
 
     <section class="group">
       <div class="group-head static"><span>Coming up</span><a class="btn small ghost" href="#projection">See projection →</a></div>
-      <div class="tx-list">${soon.length ? soon.map(e => `<div class="tx"><span class="tx-date num">${dateText(e.date)}</span>
+      <div class="tx-list">${soon.length ? soon.map(e => e.pair ? pairRow(e, true) : `<div class="tx"><span class="tx-date num">${dateText(e.date)}</span>
           <span class="tx-main"><span class="tx-name">${esc(e.name)}</span><span class="tx-raw">${esc(displayName(S.accounts[e.id]))}${e.other ? ` → ${esc(displayName(S.accounts[e.other]))}` : ""}</span></span>
           <span class="tx-amt num ${e.amt > 0 ? "pos" : ""}">${signedAmt(e.amt)}</span></div>`).join("") : `<p class="muted small" style="padding:0 14px 12px">Nothing due in the next 2 weeks.</p>`}</div>
     </section>
@@ -1191,6 +1219,183 @@ function overviewView(el) {
   });
 }
 
+// ------------------------------------------------------------------ transactions tab (every account)
+function transactionsView(el) {
+  const f = ui.txf ||= { q: "", acct: "", month: "", kind: "", hideMoves: true };
+  const accs = accounts().filter(a => !a.hidden && (a.txns || []).length);
+  let all = [];
+  for (const a of accs) for (const t of a.txns) all.push({ ...t, acct: a.id });
+  all.sort((x, y) => y.date.localeCompare(x.date) || x.acct.localeCompare(y.acct));
+  const months = [...new Set(all.map(t => t.date.slice(0, 7)))].sort().reverse();
+  const q = f.q.trim().toLowerCase();
+  const rows = all.filter(t => {
+    if (f.acct && t.acct !== f.acct) return false;
+    if (f.month && !t.date.startsWith(f.month)) return false;
+    const a = S.accounts[t.acct];
+    const b = bucketOf(a, t);
+    if (f.kind === "in" && t.amount <= 0) return false;
+    if (f.kind === "out" && t.amount >= 0) return false;
+    if (["need", "want", "save"].includes(f.kind) && b !== f.kind) return false;
+    if (f.hideMoves && !f.acct && t.amount > 0 && (counterpart(a, t) || /^Transfer from|^Payment received/i.test(P.payee(t.desc, t.amount)))) return false;   // show a move once (from the sending side)
+    if (q && !(t.desc + " " + payeeLabel(t.desc, false, t.amount) + " " + Math.abs(t.amount).toFixed(2) + " " + a.name).toLowerCase().includes(q)) return false;
+    return true;
+  });
+  const lim = ui.txLimit || 50;
+  const isMove = t => { const a = S.accounts[t.acct]; return !!counterpart(a, t) || /^(Transfer|Payment to|Payment received|PC Financial payment)/i.test(P.payee(t.desc, t.amount)); };
+  const sumIn = rows.filter(t => t.amount > 0 && !isMove(t)).reduce((s, t) => s + t.amount, 0);
+  const sumOut = rows.filter(t => t.amount < 0 && bucketOf(S.accounts[t.acct], t)).reduce((s, t) => s - t.amount, 0);
+  const byMonth = {};
+  for (const t of rows.slice(0, lim)) (byMonth[t.date.slice(0, 7)] ||= []).push(t);
+  el.innerHTML = `<div class="page-head"><h1>Transactions</h1><div class="spacer"></div><button class="btn primary" id="addFiles">＋ Add statements</button></div>
+    <div class="filters">
+      <input type="search" id="tq" placeholder="Search payee, amount or account" value="${esc(f.q)}" aria-label="Search">
+      <select id="tAcct" aria-label="Account"><option value="">All accounts</option>${accs.map(a => `<option value="${a.id}" ${a.id === f.acct ? "selected" : ""}>${esc(displayName(a))}</option>`).join("")}</select>
+      <select id="tMonth" aria-label="Month"><option value="">All months</option>${months.map(m => `<option value="${m}" ${m === f.month ? "selected" : ""}>${monthText(m, true)}</option>`).join("")}</select>
+      <select id="tKind" aria-label="Type"><option value="">Everything</option>${[["out", "Money out"], ["in", "Money in"], ["need", "Needs"], ["want", "Wants"], ["save", "Savings"]].map(([k, l]) => `<option value="${k}" ${k === f.kind ? "selected" : ""}>${l}</option>`).join("")}</select>
+    </div>
+    <label class="check small" style="margin:-4px 2px 10px"><input type="checkbox" id="tMoves" ${f.hideMoves ? "checked" : ""}> Show moves between my accounts once</label>
+    <p class="muted small" style="margin:0 2px 8px">${rows.length} transactions · money in ${amt(sumIn)} · spent ${amt(sumOut)} <span class="muted">(moves between your accounts not counted)</span></p>
+    <section class="group"><div class="tx-list">${Object.entries(byMonth).map(([m, list]) => `
+      <div class="tx-month"><span>${monthText(m, true)}</span></div>
+      ${list.map(t => { const a = S.accounts[t.acct]; const other = counterpart(a, t); const name = other ? `Transfer ${t.amount > 0 ? "from" : "to"} ${displayName(other)}` : payeeLabel(t.desc, false, t.amount); const b = bucketOf(a, t);
+        return `<a class="tx" href="#acct/${t.acct}"><span class="tx-date num">${new Date(t.date + "T12:00").toLocaleDateString("en-CA", { month: "short", day: "numeric" })}</span>
+          <span class="tx-main"><span class="tx-name">${b ? `<span class="sw" style="background:${BUCKETS[b].color}" title="${BUCKETS[b].label}"></span> ` : ""}${esc(name)}</span><span class="tx-raw">${esc(displayName(a))} · ${esc(t.desc)}</span></span>
+          <span class="tx-amt num ${t.amount > 0 ? "pos" : ""}">${signedAmt(t.amount)}</span></a>`; }).join("")}`).join("") || `<p class="muted small" style="padding:12px 14px">${all.length ? "Nothing matches." : "No transactions yet — add statements to see them here."}</p>`}
+      ${rows.length > lim ? `<div style="text-align:center;padding:10px"><button class="btn small" id="tMore">Show ${Math.min(50, rows.length - lim)} more (${rows.length - lim} left)</button></div>` : ""}</div></section>`;
+  const redo = () => { ui.txLimit = 50; transactionsView(el); };
+  $("#tq").oninput = e => { f.q = e.target.value; const pos = e.target.selectionStart; redo(); const n = $("#tq"); n.focus(); n.setSelectionRange(pos, pos); };
+  $("#tAcct").onchange = e => { f.acct = e.target.value; redo(); };
+  $("#tMonth").onchange = e => { f.month = e.target.value; redo(); };
+  $("#tKind").onchange = e => { f.kind = e.target.value; redo(); };
+  $("#tMoves").onchange = e => { f.hideMoves = e.target.checked; redo(); };
+  if ($("#tMore")) $("#tMore").onclick = () => { ui.txLimit = lim + 50; transactionsView(el); };
+  $("#addFiles").onclick = pickStatements;
+}
+
+// ------------------------------------------------------------------ one-step importing
+/** read a file once: its bytes, what kind it is, the parsed statement and (for PDFs) its text */
+async function readAny(file) {
+  const name = file.name, ext = (name.match(/\.([a-z0-9]+)$/i) || [])[1]?.toLowerCase() || "";
+  const kind = ext === "pdf" ? "pdf" : ext === "csv" ? "csv" : /^(png|jpe?g)$/.test(ext) ? "image" : "other";
+  const buf = await file.arrayBuffer();
+  let parsed = null, text = "";
+  if (kind === "csv") { text = new TextDecoder().decode(buf); parsed = P.parseStatement({ name, text }); }
+  else if (kind === "pdf") {
+    const pdfjs = await loadPdfjs();
+    const doc = await pdfjs.getDocument({ data: new Uint8Array(buf.slice(0)) }).promise;
+    const items = [];
+    for (let n = 1; n <= doc.numPages; n++) for (const it of (await (await doc.getPage(n)).getTextContent()).items) if (it.str.trim()) items.push({ page: n, x: it.transform[4], y: it.transform[5], s: it.str });
+    parsed = P.parseStatement({ name, items });
+    text = P.pdfLines(items);
+  }
+  return { file, name, kind, buf, parsed, text };
+}
+
+/** which of your accounts a statement belongs to (null if it can't tell) */
+function detectAccount(r) {
+  const list = accounts().filter(a => !a.hidden);
+  const p = r.parsed;
+  if (!p) return null;
+  if (p.kind === "ws") return list.find(a => a.inst === "ws" && (a.wsNumber || a.wsId)) || list.find(a => a.inst === "ws");
+  if (p.kind === "td-card") return list.find(a => a.inst === "td" && a.type === "credit");
+  if (p.kind === "td-visa" || p.kind === "pcf") {
+    const byDigits = list.filter(a => a.last4 && new RegExp("X+\\s*X*\\s*" + a.last4.slice(0, 2) + "?\\s*" + a.last4 + "|X{2,}\\d{0,2}\\s?" + a.last4).test(r.text));
+    if (byDigits.length) return byDigits[0];
+    return list.find(a => a.type === "credit" && a.inst === (p.kind === "pcf" ? "pcf" : "td"));
+  }
+  if (p.kind === "td-bank") {
+    const cands = list.filter(a => a.inst === "td" && a.type !== "credit");
+    // 1) the account that already has some of these exact lines
+    const keys = new Set(p.rows.map(t => [t.date, t.desc, t.amount].join("|")));
+    const scored = cands.map(a => ({ a, n: (a.txns || []).filter(t => keys.has([t.date, t.desc, t.amount].join("|"))).length })).sort((x, y) => y.n - x.n);
+    if (scored[0]?.n > 0) return scored[0].a;
+    // 2) TD lines name the *other* account in transfers, so rule those out
+    const mentioned = new Set(p.rows.flatMap(t => (t.desc.match(/\d{7,}/g) || []).map(d => d.slice(-4))));
+    const left = cands.filter(a => !a.last4 || !mentioned.has(a.last4));
+    if (left.length === 1) return left[0];
+  }
+  return null;
+}
+
+function askAccount(r) {
+  return new Promise(res => {
+    const form = dialog(`<form class="dlg" method="dialog">
+      <div class="dlg-head"><h2>Which account?</h2><button class="icon-btn" value="cancel" formnovalidate aria-label="Close">✕</button></div>
+      <p class="small" style="margin:0"><b>${esc(r.name)}</b>${r.parsed?.from ? ` · ${dateText(r.parsed.from)} – ${dateText(r.parsed.to)}` : ""}</p>
+      <label class="field">Account<select name="acct">${accounts().filter(a => !a.hidden).map(a => `<option value="${a.id}">${esc(displayName(a))}${a.last4 ? ` •••• ${a.last4}` : ""}</option>`).join("")}</select></label>
+      <div class="dlg-foot"><button class="btn" value="cancel" formnovalidate>Skip this file</button><button class="btn primary" value="save">Add to this account</button></div></form>`);
+    form.onsubmit = e => res(e.submitter?.value === "save" ? S.accounts[form.acct.value] : null);
+    $("#dlg").addEventListener("close", () => res(null), { once: true });
+  });
+}
+
+/** add any number of statement files; each goes to the account it belongs to */
+async function importFiles(files, { quiet = false } = {}) {
+  const done = [], skipped = [], unknown = [];
+  for (const file of files) {
+    try {
+      toast(`Reading ${file.name}…`, 60000);
+      const r = await readAny(file);
+      if (!r.parsed && !quiet && r.kind === "other") { skipped.push(`${file.name} (not a statement)`); continue; }
+      let a = detectAccount(r);
+      if (a && Object.values(a.files || {}).some(f => f.name === file.name && f.size === r.buf.byteLength)) { skipped.push(`${file.name} (already added)`); continue; }
+      if (!a) { if (quiet || !r.parsed) { unknown.push(file.name); continue; } a = await askAccount(r); if (!a) { skipped.push(file.name); continue; } }
+      await uploadStatement(a, null, file, { buf: r.buf, parsed: r.parsed, kind: r.kind, quiet: true });
+      done.push(`${displayName(S.accounts[a.id])}${r.parsed?.from ? ` (${dateText(r.parsed.from)} – ${dateText(r.parsed.to)})` : ""}`);
+    } catch (e) { console.warn(e); skipped.push(`${file.name} (${e.message})`); }
+  }
+  $("#toast").hidden = true;
+  if (done.length || (!quiet && (skipped.length || unknown.length))) {
+    const form = dialog(`<form class="dlg" method="dialog"><div class="dlg-head"><h2>${done.length ? `Added ${done.length} statement${done.length > 1 ? "s" : ""}` : "Nothing added"}</h2><button class="icon-btn" value="cancel" formnovalidate aria-label="Close">✕</button></div>
+      ${done.length ? `<ul class="small" style="margin:0;padding-left:18px">${done.map(x => `<li>${esc(x)}</li>`).join("")}</ul>` : ""}
+      ${skipped.length ? `<p class="muted small" style="margin:0">Skipped: ${skipped.map(esc).join(", ")}</p>` : ""}
+      ${unknown.length ? `<p class="muted small" style="margin:0">Couldn't tell which account: ${unknown.map(esc).join(", ")} — add ${unknown.length > 1 ? "them" : "it"} with ＋ Add statements.</p>` : ""}
+      <div class="dlg-foot"><button class="btn primary" value="cancel" formnovalidate>Done</button></div></form>`);
+  }
+  refresh();
+  return done.length;
+}
+function pickStatements() {
+  const inp = document.createElement("input");
+  inp.type = "file"; inp.multiple = true; inp.accept = ".pdf,.csv,application/pdf,text/csv";
+  inp.onchange = () => { if (inp.files.length) importFiles([...inp.files]); };
+  inp.click();
+}
+
+// ---- watched folder (Chrome / Edge on a computer)
+const canWatch = "showDirectoryPicker" in window;
+async function chooseFolder() {
+  try {
+    const h = await window.showDirectoryPicker({ id: "pocketbook-statements", mode: "read", startIn: "documents" });
+    await Store.set("folder", h); settings.folderName = h.name; await Store.set("settings", settings);
+    await scanFolder(true);
+  } catch (e) { if (e.name !== "AbortError") toast("Couldn't open that folder: " + e.message, 6000); }
+}
+async function scanFolder(interactive) {
+  const h = await Store.get("folder").catch(() => null);
+  if (!h) return;
+  let perm = await h.queryPermission({ mode: "read" });
+  if (perm !== "granted" && interactive) perm = await h.requestPermission({ mode: "read" });
+  ui.folderNeedsOk = perm !== "granted";
+  if (perm !== "granted") { if (current() === "overview") render(); return; }
+  const seen = (await Store.get("seenFiles")) || {};
+  const fresh = [];
+  async function walk(dir, depth) {
+    for await (const entry of dir.values()) {
+      if (entry.kind === "directory") { if (depth < 3) await walk(entry, depth + 1); continue; }
+      if (!/\.(csv|pdf)$/i.test(entry.name)) continue;
+      const f = await entry.getFile();
+      const key = f.name + "|" + f.size + "|" + f.lastModified;
+      if (!seen[key]) { fresh.push(f); seen[key] = 1; }
+    }
+  }
+  try { await walk(h, 0); } catch (e) { toast("Couldn't read the folder: " + e.message, 6000); return; }
+  await Store.set("seenFiles", seen);
+  settings.folderScan = Date.now(); Store.set("settings", settings);
+  if (fresh.length) await importFiles(fresh, { quiet: true });
+  else if (interactive) toast(`No new statements in ${h.name}`);
+}
+
 // ------------------------------------------------------------------ boot
 (async function boot() {
   try {
@@ -1198,6 +1403,9 @@ function overviewView(el) {
     settings = { ...settings, ...((await Store.get("settings")) || {}) };   // reuses sync set up in the previous version
   } catch (e) { toast("Couldn't open storage: " + e.message, 8000); }
   render();
-  if (settings.sync) doSync();
+  document.addEventListener("dragover", e => { if ([...(e.dataTransfer?.types || [])].includes("Files")) e.preventDefault(); });
+  document.addEventListener("drop", e => { if (e.dataTransfer?.files?.length) { e.preventDefault(); importFiles([...e.dataTransfer.files]); } });
+  if (settings.sync) await doSync();
+  if (canWatch && settings.folderName) scanFolder(false);
   if ("serviceWorker" in navigator && location.protocol === "https:") navigator.serviceWorker.register("sw.js");
 })();
