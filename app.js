@@ -285,9 +285,9 @@ function accountPage(el) {
       <span class="muted small">${a.type === "credit" ? "Owed" : "Balance"}</span>
       <span class="num big ${a.balance < 0 && a.type !== "credit" ? "neg" : ""}">${a.balance == null ? "Set balance" : a.type === "credit" ? amt(-a.balance) : amt(a.balance)}</span>
       <span class="muted small">${a.balance == null ? "tap to enter it" : (a.balanceSource === "manual" ? "updated " : "from statement, ") + dateText(a.asOf) + " · tap to update"}</span>
-      ${a.type === "credit" && a.limit && a.balance != null ? (() => { const left = Math.max(0, a.limit + Math.min(0, a.balance)), pct = Math.round(left / a.limit * 100);
-        return `<span class="bar big ${pct < 10 ? "low" : pct < 25 ? "mid" : ""}"><span style="width:${pct}%"></span></span>
-          <span class="small"><b class="left-amt">${amt(left)}</b> left to spend of your ${amt(a.limit)} limit</span>`; })() : ""}
+      ${a.type === "credit" && a.limit && a.balance != null ? (() => { const used = Math.max(0, -a.balance), left = Math.max(0, a.limit - used), pct = Math.min(100, Math.round(used / a.limit * 100));
+        return `<span class="bar big used ${pct > 90 ? "low" : pct > 75 ? "mid" : ""}"><span style="width:${Math.max(pct, used ? 1 : 0)}%"></span></span>
+          <span class="small"><b>${amt(used)}</b> used of your ${amt(a.limit)} limit (${pct}%) · <b class="left-amt">${amt(left)}</b> left</span>`; })() : ""}
     </button>
 
     <section class="group">
@@ -393,6 +393,7 @@ function myRules(id) {
 /** what the rule comes to today, signed for the account we're looking at (null if its base balance isn't known) */
 function ruleAmount(r, viewId) {
   let v;
+  if (r.amountType === "minpay") return minPayment(r, viewId);
   if (r.amountType === "fixed") v = r.amount;
   else {
     const base = S.accounts[r.of || r.owner];
@@ -408,7 +409,30 @@ function ruleAmount(r, viewId) {
   if (r.dir === "transfer") return viewId === r.toAccount ? v : -v;
   return -v;
 }
+/** this month's interest on an account, from its own interest rule (0 if it has none) */
+function interestOf(id) {
+  const acc = S.accounts[id];
+  const ir = Object.values(acc?.rules || {}).find(x => !x.deleted && x.amountType === "rate" && x.dir === "out");
+  if (!ir || acc.balance == null) return 0;
+  return Math.abs(acc.balance) * ir.pct / 100 / PER_YEAR[ir.freq];
+}
+/** card minimum payment: the bigger of a % of the balance, or interest + a fixed amount, never below a floor, never above the balance */
+function minPayment(r, viewId) {
+  const base = S.accounts[r.of];
+  if (!base || base.balance == null) return null;
+  const bal = Math.max(0, -base.balance);
+  let v = Math.max(bal * (r.pct || 0) / 100, (r.plusInterest ? interestOf(r.of) : 0) + (r.plusFixed || 0), r.min || 0);
+  v = Math.round(Math.min(v, bal) * 100) / 100;
+  if (r.dir === "in") return v;
+  if (r.dir === "transfer") return viewId === r.toAccount ? v : -v;
+  return -v;
+}
 function ruleText(r, viewId) {
+  if (r.amountType === "minpay") {
+    const parts = [r.pct ? `${r.pct}% of the balance` : "", r.plusInterest || r.plusFixed ? `${r.plusInterest ? "interest" : ""}${r.plusInterest && r.plusFixed ? " + " : ""}${r.plusFixed ? money(r.plusFixed) : ""}` : ""].filter(Boolean);
+    const tr = r.dir === "transfer" ? (viewId === r.toAccount ? ` · from ${S.accounts[r.owner]?.name}` : ` · to ${S.accounts[r.toAccount]?.name}`) : "";
+    return `minimum payment: ${parts.join(" or ")}${r.min ? `, at least ${money(r.min)}` : ""}${tr}`;
+  }
   const ofName = id => id === viewId ? "this account" : (S.accounts[id]?.name || "another account");
   const base = r.amountType === "fixed" ? "fixed amount"
     : r.amountType === "percent" ? `${r.pct}% of ${ofName(r.of || r.owner)}'s balance`
@@ -428,7 +452,7 @@ function openRule(ownerId, r, preset) {
     <label class="field">Name<input type="text" name="name" value="${esc(r.name)}" required placeholder="e.g. Rent, Credit card payment, Interest"></label>
     <div class="seg" id="rDir">${[["out", "Money out"], ["in", "Money in"], ["transfer", "Transfer"]].map(([k, l]) => `<button type="button" data-v="${k}" class="${r.dir === k ? "on" : ""}">${l}</button>`).join("")}</div>
     <label class="field" id="rToWrap">To account<select name="toAccount">${opts(r.toAccount || list.find(x => x.id !== ownerId)?.id, ownerId)}</select></label>
-    <div class="seg" id="rType">${[["fixed", "Fixed amount"], ["percent", "% of a balance"], ["rate", "Interest rate"]].map(([k, l]) => `<button type="button" data-v="${k}" class="${r.amountType === k ? "on" : ""}">${l}</button>`).join("")}</div>
+    <div class="seg" id="rType">${[["fixed", "Fixed amount"], ["percent", "% of a balance"], ["rate", "Interest rate"], ["minpay", "Card minimum"]].map(([k, l]) => `<button type="button" data-v="${k}" class="${r.amountType === k ? "on" : ""}">${l}</button>`).join("")}</div>
     <label class="field" id="rAmtWrap">Amount<input type="number" step="0.01" min="0" name="amount" value="${r.amount ?? ""}" inputmode="decimal"></label>
     <div class="two" id="rPctWrap">
       <label class="field"><span id="rPctLab">Percent</span><input type="number" step="0.001" min="0" name="pct" value="${r.pct ?? ""}" inputmode="decimal"></label>
@@ -437,6 +461,18 @@ function openRule(ownerId, r, preset) {
     <div class="two" id="rLimWrap">
       <label class="field">At least (optional)<input type="number" step="0.01" min="0" name="min" value="${r.min ?? ""}" inputmode="decimal"></label>
       <label class="field">At most (optional)<input type="number" step="0.01" min="0" name="max" value="${r.max ?? ""}" inputmode="decimal"></label>
+    </div>
+    <div id="rMinWrap" class="stack-fields">
+      <label class="field">Card<select name="mpOf">${opts(r.of && S.accounts[r.of]?.type === "credit" ? r.of : (r.toAccount || list.find(x => x.type === "credit")?.id))}</select></label>
+      <div class="two">
+        <label class="field">% of the balance<input type="number" step="0.01" min="0" name="mpPct" value="${r.amountType === "minpay" ? r.pct ?? "" : ""}" inputmode="decimal" placeholder="e.g. 2.2"></label>
+        <label class="field">Or interest plus ($)<input type="number" step="0.01" min="0" name="mpPlus" value="${r.plusFixed ?? ""}" inputmode="decimal" placeholder="e.g. 10"></label>
+      </div>
+      <div class="two">
+        <label class="field">Never less than ($)<input type="number" step="0.01" min="0" name="mpMin" value="${r.amountType === "minpay" ? r.min ?? "" : ""}" inputmode="decimal" placeholder="e.g. 10"></label>
+        <label class="check small" style="align-self:end;padding-bottom:8px"><input type="checkbox" name="mpInt" ${r.plusInterest !== false ? "checked" : ""}> Include this month's interest</label>
+      </div>
+      <p class="muted small" style="margin:0">Whichever is bigger, but never more than the card's balance. Interest comes from the card's own interest-rate item.</p>
     </div>
     <label class="check small" id="rCapWrap"><input type="checkbox" name="cap" ${r.capBalance ? "checked" : ""}> Never more than the balance itself (e.g. a card payment)</label>
     <div class="two">
@@ -448,7 +484,11 @@ function openRule(ownerId, r, preset) {
     <div class="dlg-foot">${isNew ? "" : `<button type="button" class="btn danger left" id="rDel">Remove</button>`}
       <button class="btn" value="cancel" formnovalidate>Cancel</button><button class="btn primary" value="save">${isNew ? "Add" : "Save"}</button></div></form>`);
   let dir = r.dir, type = r.amountType;
-  const read = () => ({ ...r, owner: ownerId, name: form.name.value.trim(), dir, amountType: type, amount: parseFloat(form.amount.value) || 0, pct: parseFloat(form.pct.value) || 0,
+  const read = () => type === "minpay"
+    ? ({ ...r, owner: ownerId, name: form.name.value.trim(), dir, amountType: type, of: form.mpOf.value, pct: parseFloat(form.mpPct.value) || 0, plusFixed: parseFloat(form.mpPlus.value) || 0,
+         min: parseFloat(form.mpMin.value) || null, plusInterest: form.mpInt.checked, max: null, capBalance: true, freq: form.freq.value, start: form.start.value,
+         toAccount: dir === "transfer" ? form.toAccount.value : "" })
+    : ({ ...r, owner: ownerId, name: form.name.value.trim(), dir, amountType: type, amount: parseFloat(form.amount.value) || 0, pct: parseFloat(form.pct.value) || 0,
     of: form.of.value, min: parseFloat(form.min.value) || null, max: parseFloat(form.max.value) || null, capBalance: form.cap.checked, freq: form.freq.value, start: form.start.value,
     toAccount: dir === "transfer" ? form.toAccount.value : "" });
   const update = () => {
@@ -456,7 +496,8 @@ function openRule(ownerId, r, preset) {
     $$("#rType button").forEach(b => b.classList.toggle("on", b.dataset.v === type));
     $("#rToWrap").hidden = dir !== "transfer";
     $("#rAmtWrap").hidden = type !== "fixed";
-    $("#rPctWrap").hidden = $("#rLimWrap").hidden = $("#rCapWrap").hidden = type === "fixed";
+    $("#rPctWrap").hidden = $("#rLimWrap").hidden = $("#rCapWrap").hidden = type === "fixed" || type === "minpay";
+    $("#rMinWrap").hidden = type !== "minpay";
     $("#rPctLab").textContent = type === "rate" ? "Rate per year (%)" : "Percent (%)";
     $("#rDateLab").textContent = form.freq.value === "once" ? "Date" : "Next date";
     const x = read(), v = ruleAmount(x, ownerId);
@@ -475,7 +516,7 @@ function openRule(ownerId, r, preset) {
   form.onsubmit = e => {
     if (e.submitter?.value !== "save") return;
     const x = read();
-    if (!x.name || (type === "fixed" ? !x.amount : !x.pct)) { e.preventDefault(); toast(type === "fixed" ? "Add a name and an amount" : "Add a name and a percent"); return; }
+    if (!x.name || (type === "fixed" ? !x.amount : type === "minpay" ? !(x.pct || x.plusFixed || x.min || x.plusInterest) : !x.pct)) { e.preventDefault(); toast(type === "fixed" ? "Add a name and an amount" : type === "minpay" ? "Add a name and how the minimum is worked out" : "Add a name and a percent"); return; }
     const { owner, next, kind, ...clean } = x;
     const acc = S.accounts[ownerId];
     touch(acc, { rules: { ...(acc.rules || {}), [r.id]: clean } });

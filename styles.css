@@ -274,3 +274,8 @@ details.group > summary::after { content: ""; }
 .hist-list .tx { padding: 7px 4px; }
 details.det-sec > summary { cursor: pointer; }
 @media (max-width: 760px) { .hist-sum { grid-template-columns: repeat(2, minmax(0, 1fr)); } }
+
+.bar.used span { background: var(--accent); }
+.bar.used.mid span { background: var(--warn); }
+.bar.used.low span { background: var(--bad); }
+.stack-fields { display: grid; gap: 10px; }
