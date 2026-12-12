@@ -279,3 +279,50 @@ details.det-sec > summary { cursor: pointer; }
 .bar.used.mid span { background: var(--warn); }
 .bar.used.low span { background: var(--bad); }
 .stack-fields { display: grid; gap: 10px; }
+
+/* ================= overview & projection ================= */
+.group.pad { padding: 14px 16px 16px; }
+.alert { border-radius: 14px; padding: 10px 14px; margin-bottom: 12px; font-size: 14px; display: grid; gap: 4px; }
+.alert.ok { background: var(--good-soft); color: var(--good); }
+.alert.bad { background: #3a1716; color: #ffb4ae; }
+.proj-head { display: flex; flex-wrap: wrap; gap: 10px 18px; align-items: center; justify-content: space-between; margin-bottom: 8px; }
+.proj-head select { border: 1px solid var(--line); background: var(--surface-2); color: var(--text); border-radius: 10px; padding: 7px 10px; font-size: 15px; max-width: 100%; }
+.proj-stats { display: flex; flex-wrap: wrap; gap: 6px 16px; }
+.neg { color: var(--bad); }
+.chart-box { position: relative; }
+.lc { width: 100%; height: auto; display: block; touch-action: pan-y; }
+.lc .gl { stroke: var(--line); stroke-width: 1; }
+.lc .zl { stroke: var(--bad); stroke-width: 1.5; stroke-dasharray: 4 4; }
+.lc .al { fill: var(--text-2); font-size: 11px; }
+.lc .ln { fill: none; stroke: var(--accent); stroke-width: 2.5; stroke-linejoin: round; }
+.lc .area { fill: var(--accent); opacity: .10; }
+.lc .ev { fill: var(--surface); stroke: var(--accent); stroke-width: 2; }
+.lc .xh { stroke: var(--text-2); stroke-width: 1; stroke-dasharray: 3 3; }
+.lc .xp { fill: var(--accent); stroke: var(--surface); stroke-width: 2; }
+.lc .hit { fill: transparent; cursor: crosshair; }
+.chart-box .tip { position: absolute; top: 6px; width: 190px; background: var(--surface-3); border: 1px solid var(--line); border-radius: 10px; padding: 8px 10px; font-size: 13px; pointer-events: none; box-shadow: 0 6px 20px rgba(0,0,0,.35); }
+.tip .tr { display: flex; justify-content: space-between; gap: 10px; }
+.split-head { display: flex; justify-content: space-between; align-items: center; gap: 10px; flex-wrap: wrap; margin-bottom: 12px; }
+.split-head h2 { margin: 0; font-size: 18px; }
+.month-nav { display: flex; align-items: center; gap: 2px; background: var(--surface-2); border-radius: 12px; }
+.month-nav span { min-width: 120px; text-align: center; font-weight: 600; font-size: 14px; }
+.stack { display: flex; height: 16px; border-radius: 99px; overflow: hidden; gap: 2px; background: var(--surface-2); }
+.stack span { display: block; height: 100%; }
+.stack span:first-child { border-radius: 99px 0 0 99px; } .stack span:last-child { border-radius: 0 99px 99px 0; }
+.buckets { display: grid; grid-template-columns: repeat(3, minmax(0, 1fr)); gap: 8px; margin-top: 12px; }
+.bucket { display: grid; grid-template-columns: 12px 1fr; gap: 2px 8px; align-items: center; text-align: left; border: 1px solid var(--line); background: var(--surface-2); color: var(--text); border-radius: 14px; padding: 10px 12px; cursor: pointer; }
+.bucket.on { border-color: var(--accent); }
+.bucket .sw { width: 12px; height: 12px; border-radius: 4px; }
+.bucket .b-name { font-weight: 650; }
+.bucket .b-amt { grid-column: 2; font-size: 20px; font-weight: 700; }
+.bucket .b-pct { grid-column: 2; }
+.sw { display: inline-block; width: 12px; height: 12px; border-radius: 4px; vertical-align: -1px; }
+.bucket-list { margin-top: 10px; max-height: 360px; overflow: auto; }
+.b-tx { width: 100%; background: none; border: 0; border-top: 1px solid var(--line); color: var(--text); text-align: left; cursor: pointer; }
+.b-tx:hover { background: var(--surface-2); }
+.alert-row { text-decoration: none; grid-template-columns: 14px minmax(0, 1fr) 0 18px; }
+.dot-sev { width: 9px; height: 9px; border-radius: 50%; background: var(--text-2); }
+.alert-row.bad .dot-sev { background: var(--bad); } .alert-row.warn .dot-sev { background: var(--warn); }
+@media (max-width: 760px) { .buckets { grid-template-columns: 1fr; } .bucket { grid-template-columns: 12px 1fr auto; } .bucket .b-amt { grid-column: 3; grid-row: 1; font-size: 17px; } .bucket .b-pct { grid-column: 2 / 4; } }
+
+.tx.no-date { grid-template-columns: minmax(0, 1fr) auto; }

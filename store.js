@@ -35,7 +35,8 @@ export function merge(a, b) {
     if (!accounts[id] || (x.updatedAt || 0) > (accounts[id].updatedAt || 0)) accounts[id] = x;
   }
   // keep anything the other side has that this version doesn't know about yet
-  return { ...b, ...a, accounts, version: 2 };
+  const prefs = (b.prefs?.updatedAt || 0) > (a.prefs?.updatedAt || 0) ? b.prefs : a.prefs;
+  return { ...b, ...a, accounts, prefs, version: 2 };
 }
 
 const b64 = s => { const bytes = new TextEncoder().encode(s); let bin = ""; for (let i = 0; i < bytes.length; i += 0x8000) bin += String.fromCharCode(...bytes.subarray(i, i + 0x8000)); return btoa(bin); };

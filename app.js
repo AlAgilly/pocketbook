@@ -109,7 +109,7 @@ function periods(a) {
 const periodText = (a, p) => a.cadence === "yearly" ? yearLabel(a, p) : monthText(p);
 
 // ------------------------------------------------------------------ router
-const views = { overview: emptyView("Overview"), transactions: emptyView("Transactions"), accounts: accountsView, projection: emptyView("Projection"), acct: accountPage };
+const views = { overview: el => overviewView(el), transactions: emptyView("Transactions"), accounts: accountsView, projection: el => projectionView(el), acct: accountPage };
 const titles = { overview: "Overview", transactions: "Transactions", accounts: "Accounts", projection: "Projection", acct: "Account" };
 function current() {
   const h = location.hash.slice(1);
@@ -878,6 +878,317 @@ function openSync() {
     settings.sync = { repo, token }; await Store.set("settings", settings);
     await doSync(true);
   };
+}
+
+// ------------------------------------------------------------------ forecast (shared by Overview and Projection)
+const addDaysISO = (d, n) => { const x = new Date(d + "T12:00"); x.setDate(x.getDate() + n); return x.toISOString().slice(0, 10); };
+const shortDay = d => new Date(d + "T12:00").toLocaleDateString("en-CA", { weekday: "short", month: "short", day: "numeric" });
+
+/** a rule's amount using simulated balances (so % and interest items follow the balance as it changes) */
+function ruleAmountWith(r, viewId, bal) {
+  const b = id => bal[id] ?? S.accounts[id]?.balance ?? null;
+  let v;
+  if (r.amountType === "minpay") {
+    const base = b(r.of); if (base == null) return null;
+    const owed = Math.max(0, -base);
+    const ir = Object.values(S.accounts[r.of]?.rules || {}).find(x => !x.deleted && x.amountType === "rate" && x.dir === "out");
+    const interest = r.plusInterest && ir ? owed * ir.pct / 100 / PER_YEAR[ir.freq] : 0;
+    v = Math.min(Math.max(owed * (r.pct || 0) / 100, interest + (r.plusFixed || 0), r.min || 0), owed);
+  } else if (r.amountType === "fixed") v = r.amount;
+  else {
+    const base = b(r.of || r.owner); if (base == null) return null;
+    v = r.amountType === "percent" ? Math.abs(base) * r.pct / 100 : Math.abs(base) * r.pct / 100 / PER_YEAR[r.freq];
+    if (r.min) v = Math.max(v, r.min);
+    if (r.max) v = Math.min(v, r.max);
+    if (r.capBalance) v = Math.min(v, Math.abs(base));
+  }
+  v = Math.round(v * 100) / 100;
+  if (r.dir === "in") return v;
+  if (r.dir === "transfer") return viewId === r.toAccount ? v : -v;
+  return -v;
+}
+
+/**
+ * Replays every recurring item (found + yours) from each account's balance date to `end`.
+ * Returns { series: {id: [{d, v}]}, events: [{date, id, name, amt, after, kind}], start }
+ * Series start today; accounts whose balance is older get their missed items applied first (marked estimated).
+ */
+function forecast(days = 60) {
+  const t0 = today(), end = addDaysISO(t0, days);
+  const list = accounts().filter(a => !a.hidden && a.balance != null);
+  const bal = {}, asOf = {};
+  for (const a of list) { bal[a.id] = a.balance; asOf[a.id] = a.asOf || t0; }
+  const evs = [];
+  for (const a of list) {
+    const txns = a.txns || [];
+    const lastTx = txns.reduce((m, t) => (t.date > m ? t.date : m), "");
+    const hiddenRec = new Set(a.hiddenRec || []);
+    if (txns.length) for (const r of P.recurring(txns, { asOf: lastTx })) {
+      if (hiddenRec.has(recKey(r))) continue;
+      let d = r.next;
+      for (let i = 0; i < 400 && d <= end; i++, d = stepDate(d, r.freq)) if (d > asOf[a.id]) evs.push({ date: d, id: a.id, name: payeeLabel(r.name, true), fixed: r.amount, kind: "found" });
+    }
+    for (const r0 of Object.values(a.rules || {})) {
+      if (r0.deleted) continue;
+      const r = { ...r0, owner: a.id };
+      let d = r.start;
+      for (let i = 0; i < 600 && d <= end; i++, d = r.freq === "once" ? "9999" : stepDate(d, r.freq)) {
+        if (r.dir === "transfer") { if (d > asOf[a.id] || (r.toAccount in asOf && d > asOf[r.toAccount])) evs.push({ date: d, id: a.id, name: r.name, rule: r, kind: "mine" }); }
+        else if (d > asOf[a.id]) evs.push({ date: d, id: a.id, name: r.name, rule: r, kind: "mine" });
+      }
+    }
+  }
+  evs.sort((x, y) => x.date.localeCompare(y.date) || (x.kind === "mine") - (y.kind === "mine"));
+  const out = [];
+  const series = {}; for (const a of list) series[a.id] = [];
+  const minDate = list.reduce((m, a) => (asOf[a.id] < m ? asOf[a.id] : m), t0);
+  let i = 0;
+  for (let d = minDate; d <= end; d = addDaysISO(d, 1)) {
+    for (; i < evs.length && evs[i].date === d; i++) {
+      const e = evs[i];
+      if (e.kind === "found") { bal[e.id] += e.fixed; out.push({ date: d, id: e.id, name: e.name, amt: e.fixed, after: bal[e.id], kind: e.kind }); continue; }
+      const r = e.rule;
+      if (r.dir === "transfer") {
+        const v = ruleAmountWith(r, r.toAccount, bal); if (v == null || !v) continue;
+        if (d > asOf[r.owner]) { bal[r.owner] -= v; out.push({ date: d, id: r.owner, name: r.name, amt: -v, after: bal[r.owner], kind: "mine", other: r.toAccount }); }
+        if (bal[r.toAccount] != null && d > asOf[r.toAccount]) { bal[r.toAccount] += v; out.push({ date: d, id: r.toAccount, name: r.name, amt: v, after: bal[r.toAccount], kind: "mine", other: r.owner }); }
+      } else {
+        const v = ruleAmountWith(r, r.owner, bal); if (v == null || !v) continue;
+        bal[r.owner] += v; out.push({ date: d, id: r.owner, name: r.name, amt: v, after: bal[r.owner], kind: "mine" });
+      }
+    }
+    if (d >= t0) for (const a of list) series[a.id].push({ d, v: Math.round(bal[a.id] * 100) / 100 });
+  }
+  for (const e of out) e.after = Math.round(e.after * 100) / 100;
+  const stale = new Set(list.filter(a => asOf[a.id] < addDaysISO(t0, -3)).map(a => a.id));
+  return { series, events: out, start: t0, end, stale, list };
+}
+const cashIds = () => accounts().filter(a => !a.hidden && a.type === "bank" && a.balance != null).map(a => a.id);
+function totalSeries(fc, ids) {
+  const len = Math.max(0, ...ids.map(id => fc.series[id]?.length || 0));
+  const out = [];
+  for (let k = 0; k < len; k++) out.push({ d: fc.series[ids[0]][k].d, v: Math.round(ids.reduce((s, id) => s + (fc.series[id]?.[k]?.v || 0), 0) * 100) / 100 });
+  return out;
+}
+
+// ------------------------------------------------------------------ line chart (one series, hover crosshair)
+function lineChart(el, pts, { events = [], label = "Balance", limit = null } = {}) {
+  if (!pts.length) { el.innerHTML = `<p class="muted small">No balance to project.</p>`; return; }
+  const W = 720, H = 240, pl = 58, pr = 12, pt = 14, pb = 28;
+  const vals = pts.map(p => p.v);
+  let lo = Math.min(0, ...vals), hi = Math.max(0, ...vals);
+  if (hi === lo) hi = lo + 1;
+  const step = niceStep((hi - lo) / 4); lo = Math.floor(lo / step) * step; hi = Math.ceil(hi / step) * step;
+  const x = k => pl + (W - pl - pr) * (k / Math.max(1, pts.length - 1));
+  const y = v => pt + (H - pt - pb) * (1 - (v - lo) / (hi - lo));
+  let grid = "";
+  for (let v = lo; v <= hi + step / 2; v += step) grid += `<line class="gl" x1="${pl}" x2="${W - pr}" y1="${y(v)}" y2="${y(v)}"/><text class="al" x="${pl - 8}" y="${y(v) + 4}" text-anchor="end">${Math.abs(v) >= 1000 ? (v / 1000).toFixed(Math.abs(v) % 1000 ? 1 : 0) + "k" : Math.round(v)}</text>`;
+  const zero = lo < 0 && hi > 0 ? `<line class="zl" x1="${pl}" x2="${W - pr}" y1="${y(0)}" y2="${y(0)}"/>` : "";
+  const ticks = [];
+  for (let k = 0; k < pts.length; k++) { const dd = pts[k].d; if (k === 0 || dd.slice(8) === "01") ticks.push(`<text class="al" x="${x(k)}" y="${H - 8}" text-anchor="${k === 0 ? "start" : "middle"}">${k === 0 ? "Today" : new Date(dd + "T12:00").toLocaleDateString("en-CA", { month: "short" })}</text>`); }
+  const path = pts.map((p, k) => `${k ? "L" : "M"}${x(k).toFixed(1)},${y(p.v).toFixed(1)}`).join("");
+  const area = `${path}L${x(pts.length - 1)},${y(Math.max(lo, 0))}L${x(0)},${y(Math.max(lo, 0))}Z`;
+  const evDays = new Set(events.map(e => e.date));
+  const dots = pts.map((p, k) => evDays.has(p.d) ? `<circle class="ev" cx="${x(k)}" cy="${y(p.v)}" r="3.5"/>` : "").join("");
+  el.innerHTML = `<svg class="lc" viewBox="0 0 ${W} ${H}" role="img" aria-label="${esc(label)} over the next ${pts.length - 1} days">
+    ${grid}${zero}${ticks.join("")}<path class="area" d="${area}"/><path class="ln" d="${path}"/>${dots}
+    <line class="xh" x1="0" x2="0" y1="${pt}" y2="${H - pb}" visibility="hidden"/><circle class="xp" r="5" visibility="hidden"/>
+    <rect class="hit" x="${pl}" y="0" width="${W - pl - pr}" height="${H}"/></svg><div class="tip" hidden></div>`;
+  const svg = $("svg", el), tip = $(".tip", el), xh = $(".xh", el), xp = $(".xp", el);
+  const move = ev => {
+    const r = svg.getBoundingClientRect();
+    const px = ((ev.touches ? ev.touches[0].clientX : ev.clientX) - r.left) * (W / r.width);
+    const k = Math.max(0, Math.min(pts.length - 1, Math.round((px - pl) / (W - pl - pr) * (pts.length - 1))));
+    const p = pts[k];
+    xh.setAttribute("x1", x(k)); xh.setAttribute("x2", x(k)); xh.setAttribute("visibility", "visible");
+    xp.setAttribute("cx", x(k)); xp.setAttribute("cy", y(p.v)); xp.setAttribute("visibility", "visible");
+    const evs = events.filter(e => e.date === p.d);
+    tip.innerHTML = `<b>${shortDay(p.d)}</b><div class="tr"><span>${esc(label)}</span><span class="num">${amt(p.v)}</span></div>${evs.map(e => `<div class="tr small"><span>${esc(e.name)}</span><span class="num">${signedAmt(e.amt)}</span></div>`).join("")}`;
+    tip.hidden = false;
+    const left = (x(k) / W) * r.width;
+    tip.style.left = Math.min(Math.max(0, left - 90), r.width - 190) + "px";
+  };
+  svg.addEventListener("pointermove", move); svg.addEventListener("touchmove", move, { passive: true });
+  svg.addEventListener("pointerleave", () => { tip.hidden = true; xh.setAttribute("visibility", "hidden"); xp.setAttribute("visibility", "hidden"); });
+}
+function niceStep(x) { const p = Math.pow(10, Math.floor(Math.log10(Math.abs(x) || 1))); const n = x / p; return (n <= 1 ? 1 : n <= 2 ? 2 : n <= 5 ? 5 : 10) * p; }
+
+// ------------------------------------------------------------------ projection tab
+function projectionView(el) {
+  const days = ui.days || 60;
+  const fc = forecast(days);
+  const cash = cashIds();
+  const opts = [{ id: "__cash", name: "All bank accounts" }, ...fc.list.map(a => ({ id: a.id, name: displayName(a) }))];
+  const sel = opts.some(o => o.id === ui.projSel) ? ui.projSel : "__cash";
+  const pts = sel === "__cash" ? totalSeries(fc, cash) : fc.series[sel] || [];
+  const evs = fc.events.filter(e => e.date >= fc.start && (sel === "__cash" ? cash.includes(e.id) && !(e.other && cash.includes(e.other)) : e.id === sel));
+  const low = pts.reduce((m, p) => (p.v < m.v ? p : m), pts[0] || { v: 0, d: fc.start });
+  const warns = [];
+  for (const a of fc.list) {
+    const s = fc.series[a.id];
+    if (a.type === "bank") { const neg = s.find(p => p.v < 0); if (neg) warns.push(`<b>${esc(displayName(a))}</b> goes below $0 on ${shortDay(neg.d)} (${amt(neg.v)})`); }
+    if (a.type === "credit" && a.limit) { const over = s.find(p => -p.v > a.limit); if (over) warns.push(`<b>${esc(displayName(a))}</b> goes over its limit on ${shortDay(over.d)}`); }
+  }
+  el.innerHTML = `<div class="page-head"><h1>Projection</h1><div class="spacer"></div>
+      <div class="seg">${[30, 60, 90].map(n => `<button data-days="${n}" class="${n === days ? "on" : ""}">${n} days</button>`).join("")}</div></div>
+    ${warns.length ? `<div class="alert bad">${warns.map(w => `<div>⚠ ${w}</div>`).join("")}</div>` : `<div class="alert ok">✓ No account goes below $0 or over its limit in the next ${days} days.</div>`}
+    <section class="group pad">
+      <div class="proj-head"><select id="projSel" aria-label="Account">${opts.map(o => `<option value="${o.id}" ${o.id === sel ? "selected" : ""}>${esc(o.name)}</option>`).join("")}</select>
+        <div class="proj-stats small"><span><span class="muted">Today</span> <b class="num">${amt(pts[0]?.v ?? 0)}</b></span><span><span class="muted">Lowest</span> <b class="num ${low.v < 0 ? "neg" : ""}">${amt(low.v)}</b> <span class="muted">${shortDay(low.d)}</span></span><span><span class="muted">In ${days} days</span> <b class="num">${amt(pts[pts.length - 1]?.v ?? 0)}</b></span></div></div>
+      <div id="chart" class="chart-box"></div>
+      ${sel !== "__cash" && fc.stale.has(sel) ? `<p class="muted small" style="margin:6px 0 0">This account's last balance is from ${dateText(S.accounts[sel].asOf)}, so today's figure is an estimate.</p>` : ""}
+      ${sel === "__cash" && cash.some(id => fc.stale.has(id)) ? `<p class="muted small" style="margin:6px 0 0">Includes estimates for ${cash.filter(id => fc.stale.has(id)).map(id => esc(displayName(S.accounts[id]))).join(", ")} (older balances).</p>` : ""}
+    </section>
+    <section class="group">
+      <div class="group-head static"><span>What's coming</span><span class="muted small">${evs.length} item${evs.length === 1 ? "" : "s"}</span></div>
+      <div class="tx-list">${evs.length ? Object.entries(evs.reduce((g, e) => ((g[e.date] ||= []).push(e), g), {})).map(([d, list]) => `
+        <div class="tx-month"><span>${shortDay(d)}</span></div>
+        ${list.map(e => `<div class="tx no-date">
+          <span class="tx-main"><span class="tx-name">${esc(e.name)}</span><span class="tx-raw">${esc(displayName(S.accounts[e.id]))} · then ${amt(e.after)}${e.kind === "mine" ? " · added by you" : ""}</span></span>
+          <span class="tx-amt num ${e.amt > 0 ? "pos" : ""}">${signedAmt(e.amt)}</span></div>`).join("")}`).join("")
+        : `<p class="muted small" style="padding:0 14px 12px">Nothing scheduled — add recurring payments on an account's page.</p>`}</div>
+    </section>
+    <p class="muted small">Built from your balances and recurring payments (found ones and ones you added). Amounts that are a % of a balance or interest are recalculated as the balance changes.</p>`;
+  lineChart($("#chart"), pts, { events: evs, label: opts.find(o => o.id === sel).name });
+  $$("[data-days]", el).forEach(b => b.onclick = () => { ui.days = +b.dataset.days; projectionView(el); });
+  $("#projSel").onchange = e => { ui.projSel = e.target.value; projectionView(el); };
+}
+
+// ------------------------------------------------------------------ needs / wants / savings
+const BUCKETS = {
+  need: { label: "Needs", color: "#338ced", target: 50, hint: "groceries, bills, rent, transit, insurance, health, school, fees" },
+  want: { label: "Wants", color: "#e76624", target: 30, hint: "eating out, shopping, subscriptions, fun" },
+  save: { label: "Savings", color: "#00a888", target: 20, hint: "money moved to savings and investment accounts" },
+};
+const NEED_RE = /GROCER|RCSS|SUPERSTORE|LOBLAW|NO ?FRILLS|FRESHCO|FOOD BASICS|\bMETRO\b|SOBEYS|FARM BOY|WALMART|COSTCO|T&T|SHOPPERS|PHARM|REXALL|DRUG|DENT|TOOTH|CLINIC|MEDICAL|PHYSIO|OPTOM|INSUR|SECURITY NATIONAL|ROGERS|\bBELL\b|TELUS|FIDO|KOODO|FREEDOM MOB|PUBLIC MOBILE|HYDRO|ENBRIDGE|ALECTRA|\bRENT\b|PRESTO|\bTTC\b|GO TRANSIT|METROLINX|MIWAY|UP EXPRESS|PETRO|\bESSO\b|\bSHELL\b|PIONEER|ULTRAMAR|HUSKY|\bGAS\b|407|PARKING|HONK|IMPARK|GREEN P|TUITION|YORK|UNIVERSITY|COLLEGE|BOOKSTORE|SOLGEN|NSLSC|OSAP|STUDENT LOAN|\bLOAN\b|SERVICEONTARIO|SERVICE ONTARIO|\bCRA\b|RECEIVER GENERAL|INTEREST|ACCOUNT FEE|\bFEE\b|OVERDRAFT|OIL CHANGE|TIRE|MECHANIC/;
+const isSavingsAcct = a => a && (a.type === "invest" || /saving|tfsa|fhsa|rrsp|resp/i.test(a.name));
+
+/** which bucket a transaction belongs to (null = not spending: money in, card payments, moves between your own accounts) */
+function bucketOf(a, t) {
+  if (t.amount >= 0) return null;
+  if (a.type === "invest" || a.type === "tax" || a.type === "loan" || a.type === "school") return null;
+  const p = P.payee(t.desc, t.amount);
+  const key = P.matchRoot(t.desc);
+  const forced = S.prefs?.buckets?.[key];
+  if (forced) return forced === "skip" ? null : forced;
+  const other = counterpart(a, t) || (Math.abs(t.amount) >= 20 ? accounts().find(o => o.id !== a.id && (o.txns || []).some(x => Math.abs(x.amount + t.amount) < 0.005 && Math.abs((Date.parse(x.date) - Date.parse(t.date)) / 864e5) <= 4)) : null);
+  const toAcct = other || accounts().find(x => x.last4 && new RegExp("…" + x.last4).test(p));
+  if (toAcct || /^(Transfer|Payment to|PC Financial payment)/i.test(p)) return isSavingsAcct(toAcct) && !isSavingsAcct(a) ? "save" : null;
+  if (/^(SEND E-TFR|E-TRANSFER)/i.test(t.desc)) return "want";
+  return NEED_RE.test(t.desc.toUpperCase()) ? "need" : "want";
+}
+function monthSplit(month) {
+  const res = { need: 0, want: 0, save: 0, items: { need: [], want: [], save: [] } };
+  for (const a of accounts()) {
+    if (a.hidden || (a.type !== "bank" && a.type !== "credit")) continue;
+    for (const t of a.txns || []) {
+      if (!t.date.startsWith(month)) continue;
+      const b = bucketOf(a, t);
+      if (!b) continue;
+      res[b] += -t.amount;
+      res.items[b].push({ ...t, acct: a.id });
+    }
+  }
+  return res;
+}
+const dataMonths = () => [...new Set(accounts().flatMap(a => (a.txns || []).map(t => t.date.slice(0, 7))))].sort().reverse();
+function setBucket(key, b) {
+  S.prefs = { ...(S.prefs || {}), buckets: { ...(S.prefs?.buckets || {}), [key]: b }, updatedAt: Date.now() };
+  save();
+}
+
+// ------------------------------------------------------------------ overview tab
+function overviewView(el) {
+  const list = accounts().filter(a => !a.hidden);
+  if (!list.length) { el.innerHTML = `<h1>Overview</h1><div class="empty"><p>Add your accounts on the <a href="#accounts">Accounts</a> tab to get started.</p></div>`; return; }
+  const fc = forecast(45);
+  const cash = cashIds();
+  const cashNow = cash.reduce((s, id) => s + (fc.series[id]?.[0]?.v ?? S.accounts[id].balance), 0);
+  // next pay: the first money-in that isn't a move between your own accounts
+  const pay = fc.events.find(e => e.amt > 0 && cash.includes(e.id) && !e.other && !/^Transfer|interest/i.test(e.name) && e.date > fc.start);
+  const until = pay ? pay.date : addDaysISO(fc.start, 14);
+  const tot = totalSeries(fc, cash).filter(p => p.d < until);
+  const safe = tot.length ? Math.min(...tot.map(p => p.v)) : cashNow;
+  const owed = list.filter(a => a.type === "credit" && a.balance < 0).reduce((s, a) => s - a.balance, 0);
+  const net = list.filter(a => a.balance != null).reduce((s, a) => s + a.balance, 0);
+  const win = fc.events.filter(e => e.date >= fc.start && e.date <= addDaysISO(fc.start, 14));
+  const soon = win.filter(e => !(e.other && e.amt > 0) && !(e.kind === "found" && e.amt > 0 && /^Transfer from/i.test(e.name) && win.some(x => x.date === e.date && x.id !== e.id && Math.abs(x.amt + e.amt) < 0.005))).slice(0, 12);
+
+  const months = dataMonths();
+  if (!ui.ovMonth || !months.includes(ui.ovMonth)) ui.ovMonth = months[0] === today().slice(0, 7) && months[1] ? months[1] : months[0];
+  const m = ui.ovMonth, mi = months.indexOf(m);
+  const sp = monthSplit(m);
+  const total = sp.need + sp.want + sp.save;
+
+  // things worth a look
+  const alerts = [];
+  for (const a of list) {
+    const s = fc.series[a.id] || [];
+    if (a.type === "bank") { const neg = s.find(p => p.v < 0); if (neg) alerts.push({ sev: "bad", html: `<b>${esc(displayName(a))}</b> is projected to go below $0 on ${shortDay(neg.d)}`, go: "projection" }); }
+    if (a.type === "credit" && a.limit && a.balance != null && -a.balance / a.limit > 0.75) alerts.push({ sev: "warn", html: `<b>${esc(displayName(a))}</b> is ${Math.round(-a.balance / a.limit * 100)}% used`, go: "acct/" + a.id });
+    const age = a.asOf ? Math.round((Date.now() - Date.parse(a.asOf)) / 864e5) : null;
+    if (a.balance != null && age > 30 && a.type !== "tax") alerts.push({ sev: "warn", html: `<b>${esc(displayName(a))}</b> balance is ${age} days old`, go: "acct/" + a.id });
+    const miss = periods(a).filter(p => !a.have?.[p]);
+    if (miss.length && a.cadence !== "yearly") alerts.push({ sev: "info", html: `<b>${esc(displayName(a))}</b>: ${miss.length} statement${miss.length > 1 ? "s" : ""} missing (${miss.slice(-2).map(p => periodText(a, p)).join(", ")})`, go: "acct/" + a.id });
+  }
+  const cra = list.find(a => a.type === "tax" && a.balance < 0);
+  if (cra) alerts.push({ sev: "warn", html: `You owe <b>${amt(-cra.balance)}</b> to the CRA (as of ${dateText(cra.asOf)})`, go: "acct/" + cra.id });
+
+  el.innerHTML = `<div class="acc-head"><div><h1>Overview</h1><p class="sub">${new Date().toLocaleDateString("en-CA", { weekday: "long", month: "long", day: "numeric" })}</p></div></div>
+    <section class="hero">
+      <div class="hero-l">
+        <div class="hero-label">Safe to spend</div>
+        <div class="hero-amt num">${amt(Math.max(0, safe))}</div>
+        <div class="hero-foot">${pay ? `until money next comes in on ${shortDay(pay.date)} (${esc(pay.name)}, ${signedAmt(pay.amt)})` : "over the next 2 weeks"}, after the bills and payments due before then</div>
+      </div>
+      <div class="hero-pill quiet"><div><b>In your bank accounts</b><span class="num">${amt(cashNow)}</span></div></div>
+    </section>
+    <div class="tiles">
+      <div class="tile"><div class="label">Net worth</div><div class="value num">${amt(net)}</div></div>
+      <div class="tile"><div class="label">Owed on cards</div><div class="value num">${amt(owed)}</div></div>
+      <div class="tile"><div class="label">Due next 14 days</div><div class="value num">${amt(-soon.filter(e => e.amt < 0).reduce((s, e) => s + e.amt, 0))}</div></div>
+      <div class="tile"><div class="label">Needs attention</div><div class="value num">${alerts.filter(x => x.sev !== "info").length}</div></div>
+    </div>
+
+    <section class="group pad">
+      <div class="split-head"><h2>Where your money went</h2>
+        <div class="month-nav"><button class="icon-btn" id="mPrev" ${mi >= months.length - 1 ? "disabled" : ""} aria-label="Previous month">‹</button><span>${m ? monthText(m, true) : ""}</span><button class="icon-btn" id="mNext" ${mi <= 0 ? "disabled" : ""} aria-label="Next month">›</button></div></div>
+      ${total ? `<div class="stack" role="img" aria-label="Needs ${amt(sp.need)}, wants ${amt(sp.want)}, savings ${amt(sp.save)}">
+          ${Object.entries(BUCKETS).map(([k, b]) => sp[k] ? `<span style="width:${(sp[k] / total) * 100}%;background:${b.color}" title="${b.label}: ${amt(sp[k])}"></span>` : "").join("")}</div>
+        <div class="buckets">${Object.entries(BUCKETS).map(([k, b]) => `<button class="bucket ${ui.bucket === k ? "on" : ""}" data-bucket="${k}">
+            <span class="sw" style="background:${b.color}"></span><span class="b-name">${b.label}</span>
+            <span class="b-amt num">${amt(sp[k])}</span><span class="b-pct muted small">${Math.round((sp[k] / total) * 100)}% · aim ${b.target}%</span></button>`).join("")}</div>
+        ${ui.bucket ? `<div class="bucket-list"><p class="muted small" style="margin:0 0 4px">${BUCKETS[ui.bucket].label}: ${BUCKETS[ui.bucket].hint}. Tap a line to move it (and everything from that payee) to another group.</p>
+          ${sp.items[ui.bucket].sort((x, y) => y.date.localeCompare(x.date)).map(t => `<button class="tx b-tx" data-move="${esc(P.matchRoot(t.desc))}"><span class="tx-date num">${dateText(t.date)}</span>
+            <span class="tx-main"><span class="tx-name">${esc(payeeLabel(t.desc, false, t.amount))}</span><span class="tx-raw">${esc(displayName(S.accounts[t.acct]))}</span></span><span class="tx-amt num">${signedAmt(t.amount)}</span></button>`).join("") || `<p class="muted small">Nothing in ${BUCKETS[ui.bucket].label.toLowerCase()} this month.</p>`}</div>` : ""}
+        <p class="muted small" style="margin:8px 0 0">Spending from your bank accounts and cards. Card payments and moves between your accounts aren't counted twice. ${m === months[0] ? "This month is still in progress — it fills in as statements come in." : ""}</p>`
+      : `<p class="muted small">No spending found for this month yet.</p>`}
+    </section>
+
+    <section class="group">
+      <div class="group-head static"><span>Coming up</span><a class="btn small ghost" href="#projection">See projection →</a></div>
+      <div class="tx-list">${soon.length ? soon.map(e => `<div class="tx"><span class="tx-date num">${dateText(e.date)}</span>
+          <span class="tx-main"><span class="tx-name">${esc(e.name)}</span><span class="tx-raw">${esc(displayName(S.accounts[e.id]))}${e.other ? ` → ${esc(displayName(S.accounts[e.other]))}` : ""}</span></span>
+          <span class="tx-amt num ${e.amt > 0 ? "pos" : ""}">${signedAmt(e.amt)}</span></div>`).join("") : `<p class="muted small" style="padding:0 14px 12px">Nothing due in the next 2 weeks.</p>`}</div>
+    </section>
+
+    ${alerts.length ? `<section class="group">
+      <div class="group-head static"><span>Needs attention</span></div>
+      <div class="rows">${alerts.map(x => `<a class="row alert-row ${x.sev}" href="#${x.go}"><span class="dot-sev"></span><span class="row-main"><span class="row-sub" style="color:var(--text);white-space:normal">${x.html}</span></span><span></span><svg class="chev-r" viewBox="0 0 24 24"><path d="M9 6l6 6-6 6"/></svg></a>`).join("")}</div>
+    </section>` : ""}`;
+
+  if ($("#mPrev")) $("#mPrev").onclick = () => { ui.ovMonth = months[mi + 1]; overviewView(el); };
+  if ($("#mNext")) $("#mNext").onclick = () => { ui.ovMonth = months[mi - 1]; overviewView(el); };
+  $$("[data-bucket]", el).forEach(b => b.onclick = () => { ui.bucket = ui.bucket === b.dataset.bucket ? null : b.dataset.bucket; overviewView(el); });
+  $$("[data-move]", el).forEach(b => b.onclick = () => {
+    const key = b.dataset.move;
+    const form = dialog(`<form class="dlg" method="dialog"><div class="dlg-head"><h2>Move “${esc(nice(key))}”</h2><button class="icon-btn" value="cancel" formnovalidate aria-label="Close">✕</button></div>
+      <p class="muted small" style="margin:0">Applies to every payment to ${esc(nice(key))}, past and future.</p>
+      <div class="stack-btns">${Object.entries(BUCKETS).map(([k, x]) => `<button type="button" class="btn" data-to="${k}"><span class="sw" style="background:${x.color}"></span> ${x.label}</button>`).join("")}
+        <button type="button" class="btn" data-to="skip">Don't count it (it's a transfer or a refund)</button></div>
+      <div class="dlg-foot"><button class="btn" value="cancel" formnovalidate>Cancel</button></div></form>`);
+    $$("[data-to]", form).forEach(x => x.onclick = () => { setBucket(key, x.dataset.to); $("#dlg").close(); overviewView(el); toast("Moved"); });
+  });
 }
 
 // ------------------------------------------------------------------ boot
