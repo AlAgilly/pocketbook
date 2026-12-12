@@ -1,5 +1,6 @@
 // Pocketbook
 import * as Store from "./store.js";
+import * as P from "./parse.js";
 
 const $ = (sel, el = document) => el.querySelector(sel);
 const $$ = (sel, el = document) => [...el.querySelectorAll(sel)];
@@ -108,17 +109,22 @@ function periods(a) {
 const periodText = (a, p) => a.cadence === "yearly" ? yearLabel(a, p) : monthText(p);
 
 // ------------------------------------------------------------------ router
-const views = { overview: emptyView("Overview"), transactions: emptyView("Transactions"), accounts: accountsView, projection: emptyView("Projection") };
-const titles = { overview: "Overview", transactions: "Transactions", accounts: "Accounts", projection: "Projection" };
-function current() { const v = location.hash.slice(1); return views[v] ? v : "overview"; }
+const views = { overview: emptyView("Overview"), transactions: emptyView("Transactions"), accounts: accountsView, projection: emptyView("Projection"), acct: accountPage };
+const titles = { overview: "Overview", transactions: "Transactions", accounts: "Accounts", projection: "Projection", acct: "Account" };
+function current() {
+  const h = location.hash.slice(1);
+  if (h.startsWith("acct/")) { ui.detail = decodeURIComponent(h.slice(5)); return S.accounts[ui.detail] ? "acct" : "accounts"; }
+  ui.detail = null;
+  return views[h] ? h : "overview";
+}
 function render() {
   const v = current();
-  $$(".nav a[data-view]").forEach(a => a.classList.toggle("active", a.dataset.view === v));
-  document.title = `${titles[v]} · Pocketbook`;
+  $$(".nav a[data-view]").forEach(a => a.classList.toggle("active", a.dataset.view === (v === "acct" ? "accounts" : v)));
+  document.title = `${v === "acct" ? S.accounts[ui.detail].name : titles[v]} · Pocketbook`;
   views[v]($("#main"));
 }
 function emptyView(title) { return el => { el.innerHTML = `<h1>${title}</h1><div class="empty">Nothing here yet.</div>`; }; }
-window.addEventListener("hashchange", () => { render(); $("#main").focus({ preventScroll: true }); window.scrollTo(0, 0); });
+window.addEventListener("hashchange", () => { ui.open = null; ui.q = ""; ui.limit = 150; render(); $("#main").focus({ preventScroll: true }); window.scrollTo(0, 0); });
 
 // ------------------------------------------------------------------ accounts tab
 const ICONS = {
@@ -209,7 +215,7 @@ function accountsView(el) {
     const c = new Set(ui.closed || []); c.has(b.dataset.group) ? c.delete(b.dataset.group) : c.add(b.dataset.group);
     ui.closed = [...c]; render();
   });
-  $$("[data-acct]", el).forEach(r => r.onclick = () => openDetail(r.dataset.acct));
+  $$("[data-acct]", el).forEach(r => r.onclick = () => { location.hash = "acct/" + encodeURIComponent(r.dataset.acct); });
   setSyncText(syncStatus());
 }
 const syncStatus = () => settings.sync ? (settings.lastError ? "Sync problem — open Manage" : settings.lastSync ? "Synced " + new Date(settings.lastSync).toLocaleString([], { month: "short", day: "numeric", hour: "numeric", minute: "2-digit" }) : "Sync on") : "Sync is off on this device";
@@ -234,25 +240,38 @@ function rowHTML(a) {
   </button>`;
 }
 
-// ------------------------------------------------------------------ account detail (statements live here)
-function openDetail(id) {
-  const d = $("#detail");
-  ui.detail = id;
-  renderDetail();
-  if (!d.open) d.showModal();
-  d.onclose = () => { ui.detail = null; ui.open = null; };
+// ------------------------------------------------------------------ account page
+/** payee name with "…0973" turned into the matching account's name */
+const KEEP_UPPER = /^(TD|PC|CRA|ATM|USD|CAD|HST|GST|ON|BC|QC|NYT|KFC|A&W|YRT|TTC|GO|UP|EFT|ETR|NSF|IKEA|OSAP|BMO|RBC|CIBC|ID|TV|PAD)$/;
+/** "SECURITY NATIONAL INSU" → "Security National Insu"; short codes like TD stay as they are */
+const nice = s => /[a-z]/.test(s) ? s : s.toLowerCase().replace(/(^|[\s*\/(-])([a-z0-9&'.]+)/g, (m, sep, w) => sep + (KEEP_UPPER.test(w.toUpperCase()) ? w.toUpperCase() : w[0].toUpperCase() + w.slice(1)));
+/** payee name with "…0973" turned into the matching account's name */
+function payeeLabel(desc, ready) {
+  const p = ready ? desc : P.payee(desc);
+  return nice(p).replace(/…(\d{4})/, (m, d) => accounts().find(a => a.name.includes(d))?.name || m);
 }
-function renderDetail() {
-  const d = $("#detail"), a = S.accounts[ui.detail];
-  if (!a) { if (d.open) d.close(); return; }
+const signedAmt = v => (v > 0 ? "+" : v < 0 ? "−" : "") + (hidden() ? "••••" : fmt.format(Math.abs(v)));
+
+function accountPage(el) {
+  const a = S.accounts[ui.detail];
   const inst = INST[a.inst] || INST.other;
   const ps = periods(a), missing = ps.filter(p => !a.have?.[p]);
   const openP = ui.open;
   const url = a.url || inst.url;
-  d.innerHTML = `<div class="det">
-    <div class="det-head">
-      <button class="icon-btn" id="dClose" aria-label="Back"><svg class="ico" viewBox="0 0 24 24"><path d="M15 6l-6 6 6 6"/></svg></button>
-      <div class="det-title"><span class="row-ico">${icon(a.type)}</span><div><h2>${esc(a.name)}</h2><div class="muted small">${TYPES[a.type]?.label || "Account"} · ${esc(inst.name)}</div></div></div>
+  const txns = a.txns || [];
+  const lastTx = txns.reduce((m, t) => (t.date > m ? t.date : m), "");
+  const rec = txns.length ? P.recurring(txns, { asOf: lastTx }) : [];
+  const q = (ui.q || "").trim().toLowerCase();
+  const shown = q ? txns.filter(t => (t.desc + " " + payeeLabel(t.desc) + " " + Math.abs(t.amount).toFixed(2)).toLowerCase().includes(q)) : txns;
+  const lim = ui.limit || 150;
+  const byMonth = {};
+  for (const t of shown.slice(0, lim)) (byMonth[t.date.slice(0, 7)] ||= []).push(t);
+  const monthTotals = m => { let i = 0, o = 0; for (const t of shown) if (t.date.startsWith(m)) t.amount > 0 ? (i += t.amount) : (o -= t.amount); return [i, o]; };
+
+  el.innerHTML = `<div class="ap">
+    <div class="ap-head">
+      <a class="icon-btn back" href="#accounts" aria-label="Back to accounts"><svg class="ico" viewBox="0 0 24 24"><path d="M15 6l-6 6 6 6"/></svg></a>
+      <div class="det-title"><span class="row-ico">${icon(a.type)}</span><div><h1>${esc(a.name)}</h1><div class="muted small">${TYPES[a.type]?.label || "Account"} · ${esc(inst.name)}</div></div></div>
       <button class="btn small ghost" id="dEdit">Edit</button>
     </div>
     <button class="det-bal" id="dBal">
@@ -260,8 +279,36 @@ function renderDetail() {
       <span class="num big ${a.balance < 0 && a.type !== "credit" ? "neg" : ""}">${a.balance == null ? "Set balance" : a.type === "credit" ? amt(-a.balance) : amt(a.balance)}</span>
       <span class="muted small">${a.balance == null ? "tap to enter it" : (a.balanceSource === "manual" ? "updated " : "from statement, ") + dateText(a.asOf) + " · tap to update"}</span>
     </button>
-    <section class="det-sec">
-      <div class="det-sec-head"><b>Statements</b><span class="muted small">${ps.length ? (missing.length ? `${missing.length} of ${ps.length} missing` : "all saved") : "none expected yet"}</span></div>
+
+    <section class="group">
+      <div class="group-head static"><span>Recurring</span><span class="muted small">${rec.length ? `${rec.length} found` : ""}</span></div>
+      <div class="rows">${rec.length ? rec.map(r => {
+        const late = r.next < today();
+        return `<div class="row rec">
+          <span class="row-ico ${r.amount > 0 ? "in" : ""}"><svg class="ico" viewBox="0 0 24 24"><path d="M17 2l4 4-4 4"/><path d="M3 11V9a3 3 0 013-3h15M7 22l-4-4 4-4"/><path d="M21 13v2a3 3 0 01-3 3H3"/></svg></span>
+          <span class="row-main"><span class="row-name">${esc(payeeLabel(r.name, true))}</span>
+            <span class="row-sub">${r.label}${r.variable ? " · amount varies" : ""} · ${late ? `expected ${dateText(r.next)} — not in your statements yet` : `next ${dateText(r.next)}`}</span></span>
+          <span class="row-r"><span class="row-amt num ${r.amount > 0 ? "pos" : ""}">${signedAmt(r.amount)}</span></span><span></span>
+        </div>`; }).join("")
+        : `<p class="muted small" style="padding:4px 10px 10px;margin:0">${txns.length ? "No repeating payments found yet." : "Upload this account's statements to see its transactions and repeating payments."}</p>`}</div>
+    </section>
+
+    <section class="group">
+      <div class="group-head static"><span>Transactions</span><span class="muted small">${txns.length ? `${txns.length} since ${dateText(txns[txns.length - 1].date)}` : ""}</span></div>
+      ${txns.length ? `<div class="tx-search"><input type="search" id="txq" placeholder="Search payee or amount" value="${esc(ui.q || "")}" aria-label="Search transactions"></div>` : ""}
+      <div class="tx-list">${Object.entries(byMonth).map(([m, list]) => { const [i, o] = monthTotals(m); return `
+        <div class="tx-month"><span>${monthText(m, true)}</span><span class="muted small num">${i ? `in ${amt(i)}` : ""}${i && o ? " · " : ""}${o ? `out ${amt(o)}` : ""}</span></div>
+        ${list.map(t => { const name = payeeLabel(t.desc); return `<div class="tx">
+          <span class="tx-date num">${new Date(t.date + "T12:00").toLocaleDateString("en-CA", { month: "short", day: "numeric" })}</span>
+          <span class="tx-main"><span class="tx-name">${esc(name)}</span>${name.toUpperCase() !== t.desc.toUpperCase() ? `<span class="tx-raw">${esc(t.desc)}</span>` : ""}</span>
+          <span class="tx-amt num ${t.amount > 0 ? "pos" : ""}">${signedAmt(t.amount)}</span></div>`; }).join("")}`; }).join("")
+        || (txns.length ? `<p class="muted small" style="padding:0 14px">Nothing matches.</p>` : "")}
+        ${shown.length > lim ? `<div style="text-align:center;padding:10px"><button class="btn small" id="more">Show more (${shown.length - lim} left)</button></div>` : ""}</div>
+    </section>
+
+    <details class="group stmt-box" ${openP || ui.stmtsOpen ? "open" : ""}>
+      <summary class="group-head"><span>Statements</span><span class="muted small">${ps.length ? (missing.length ? `${missing.length} of ${ps.length} missing` : "all saved") : "none expected yet"}</span></summary>
+      <div class="det-sec" style="padding:0 14px 14px">
       <div class="chips">${ps.slice().reverse().map(p => `<button class="chip ${a.have?.[p] ? "have" : "miss"} ${openP === p ? "on" : ""}" data-chip="${p}">${a.have?.[p] ? (filesFor(a, p).length ? "📄" : "✓") : "⬇"} ${esc(periodText(a, p))}</button>`).join("")}</div>
       ${openP ? `<div class="chip-panel">${a.have?.[openP]
         ? (() => { const fs = filesFor(a, openP); return `<div class="small"><b>${esc(periodText(a, openP))}</b> is saved.</div>
@@ -270,31 +317,31 @@ function renderDetail() {
             <div class="row-gap"><label class="btn small">⬆ ${fs.length ? "Add another file" : "Add the file"}<input type="file" hidden accept=".pdf,.csv,.png,.jpg,.jpeg,application/pdf,text/csv,image/*" data-upload></label>
               <button class="btn small ghost" data-mark="0">Mark as missing</button></div>`; })()
         : `<div class="small"><b>${esc(periodText(a, openP))}</b> — how to get it:</div>
-           <ol class="steps small">${inst.steps(a, openP).map(s => `<li>${s}</li>`).join("")}</ol>
+           <ol class="steps small">${inst.steps(a, openP).map(x => `<li>${x}</li>`).join("")}</ol>
            <div class="row-gap">${(inst.links && !a.url ? inst.links : url ? [{ label: inst.name, url }] : []).map(l => `<button class="btn small primary" data-go="${esc(l.url)}">Open ${esc(l.label)} ↗</button>`).join("")}
              <label class="btn small">⬆ Upload it<input type="file" hidden accept=".pdf,.csv,.png,.jpg,.jpeg,application/pdf,text/csv,image/*" data-upload></label>
              <button class="btn small ghost" data-mark="1">✓ Saved elsewhere</button></div>
            ${!a.url && url ? `<p class="muted small" style="margin:0">Tip: once you're signed in and on the download page, paste its address into <b>Edit › Statement page</b> to jump straight there next time.</p>` : ""}`}</div>` : ""}
-    </section>
-    ${(a.history || []).length ? `<section class="det-sec"><div class="det-sec-head"><b>Balance history</b></div>
-      <div class="hist">${(a.history || []).slice().sort((x, y) => y.d.localeCompare(x.d)).slice(0, 12).map(h => `<div><span>${dateText(h.d)}${h.note ? ` <span class="muted small">· ${esc(h.note)}</span>` : ""}</span><span class="num">${a.type === "credit" ? amt(-h.v) : amt(h.v)}</span></div>`).join("")}</div></section>` : ""}
+      </div>
+    </details>
   </div>`;
-  $("#dClose").onclick = () => d.close();
   $("#dEdit").onclick = () => openAccount(a);
   $("#dBal").onclick = () => setBalance(a);
-  $$("[data-chip]", d).forEach(b => b.onclick = () => { ui.open = ui.open === b.dataset.chip ? null : b.dataset.chip; renderDetail(); });
-  $$("[data-go]", d).forEach(b => b.onclick = () => window.open(b.dataset.go, "_blank", "noopener"));
-  $$("[data-view]", d).forEach(b => b.onclick = () => viewFile(a, b.dataset.view, openP));
-  $$("[data-upload]", d).forEach(inp => inp.onchange = () => { if (inp.files[0]) uploadStatement(a, openP, inp.files[0]); });
-  $$("[data-mark]", d).forEach(b => b.onclick = () => {
+  const box = $(".stmt-box", el); box.ontoggle = () => { ui.stmtsOpen = box.open; };
+  if ($("#txq")) $("#txq").oninput = e => { ui.q = e.target.value; ui.limit = 150; const pos = e.target.selectionStart; accountPage(el); const n = $("#txq"); n.focus(); n.setSelectionRange(pos, pos); };
+  if ($("#more")) $("#more").onclick = () => { ui.limit = lim + 300; accountPage(el); };
+  $$("[data-chip]", el).forEach(b => b.onclick = () => { ui.open = ui.open === b.dataset.chip ? null : b.dataset.chip; accountPage(el); });
+  $$("[data-go]", el).forEach(b => b.onclick = () => window.open(b.dataset.go, "_blank", "noopener"));
+  $$("[data-view]", el).forEach(b => b.onclick = () => viewFile(a, b.dataset.view, openP));
+  $$("[data-upload]", el).forEach(inp => inp.onchange = () => { if (inp.files[0]) uploadStatement(a, openP, inp.files[0]); });
+  $$("[data-mark]", el).forEach(b => b.onclick = () => {
     const have = { ...(a.have || {}) };
     if (b.dataset.mark === "1") have[openP] = true; else delete have[openP];
     touch(a, { have }); toast(b.dataset.mark === "1" ? `${periodText(a, openP)} marked as saved` : `${periodText(a, openP)} marked as missing`);
     ui.open = null; refresh();
   });
 }
-/** redraw the page and, if it's open, the account sheet */
-function refresh() { render(); if (ui.detail && $("#detail").open) renderDetail(); }
+function refresh() { render(); }
 
 // ------------------------------------------------------------------ quick actions
 function openTransfer() {
@@ -408,14 +455,67 @@ async function uploadStatement(a, p, file) {
   const path = `statements/${a.id}/${from}_${to}_${slug(file.name)}${ext ? "." + ext : ""}`;
   toast("Uploading…", 60000);
   try {
+    // read the statement itself: its real dates, balance and transactions
+    let parsed = null;
+    try { parsed = await readStatement(kind, buf, file.name); } catch (e) { console.warn(e); }
+    if (parsed?.from) { from = parsed.from; to = parsed.to; }
     await Store.putFile(settings.sync, path, buf);
     const have = { ...(a.have || {}) };
-    have[p] = true;
-    if (kind === "csv") for (const q of periods(a)) { const [qf, qt] = periodRange(a, q); if (from <= qf && to >= qt) have[q] = true; }   // a download covering whole months ticks them all
-    touch(a, { have, files: { ...(a.files || {}), [fid]: { name: file.name, path, from, to, kind, size: buf.byteLength, at: Date.now() } } });
+    if (p) have[p] = true;
+    for (const q of periods(a)) { const [qf, qt] = periodRange(a, q); if (from <= qf && to >= qt) have[q] = true; }   // a download covering whole months ticks them all
+    if (parsed?.kind === "pcf" || parsed?.kind === "td-visa") have[to.slice(0, 7)] = true;                            // card statements count for the month they end in
+    const ch = { have, files: { ...(a.files || {}), [fid]: { name: file.name, path, from, to, kind, size: buf.byteLength, at: Date.now() } } };
+    if (parsed) {
+      if (parsed.kind === "ws") {
+        // one Wealthsimple file has every account in it: give each account its own lines
+        for (const other of accounts()) if (other.id !== a.id && other.wsId) { const rows = parsed.rows.filter(r => r.wsAccount === other.wsId); if (rows.length) touch(other, { txns: mergeTxns(other, rows, false, fid) }); }
+        if (a.wsId) parsed.rows = parsed.rows.filter(r => r.wsAccount === a.wsId);
+      }
+      ch.txns = mergeTxns({ ...a, files: ch.files }, parsed.rows, kind === "pdf", fid, parsed);
+      if (parsed.balance != null && (!a.asOf || parsed.to >= a.asOf)) {
+        Object.assign(ch, { balance: parsed.balance, asOf: parsed.to, balanceSource: "statement", history: [...(a.history || []).filter(h => h.d !== parsed.to), { d: parsed.to, v: parsed.balance, note: "statement" }] });
+      }
+      if (parsed.limit && a.type === "credit") ch.limit = parsed.limit;
+    }
+    touch(a, ch);
     toast(settings.sync ? "Uploaded — it's on all your devices" : "Saved on this device (turn on sync to see it everywhere)", 5000);
     refresh();
   } catch (e) { toast(e.message, 7000); }
+}
+
+/** text items of a PDF, or the text of a CSV, run through the statement readers */
+async function readStatement(kind, buf, name) {
+  if (kind === "csv") return P.parseStatement({ name, text: new TextDecoder().decode(buf) });
+  if (kind !== "pdf") return null;
+  const pdfjs = await loadPdfjs();
+  const doc = await pdfjs.getDocument({ data: new Uint8Array(buf.slice(0)) }).promise;
+  const items = [];
+  for (let n = 1; n <= doc.numPages; n++) for (const it of (await (await doc.getPage(n)).getTextContent()).items) if (it.str.trim()) items.push({ page: n, x: it.transform[4], y: it.transform[5], s: it.str });
+  return P.parseStatement({ name, items });
+}
+/** add a statement's lines to an account without doubling up on what other statements already gave */
+function mergeTxns(a, rows, isPdf, fid, parsed) {
+  const start = (a.start && a.start.length === 7 ? a.start + "-01" : "2026-01-01");
+  const clean = rows.filter(r => r.date >= start).map(r => ({ date: r.date, desc: r.desc, amount: r.amount, src: fid }));
+  let cur = (a.txns || []).slice();
+  const isPdfSrc = id => a.files?.[id]?.kind === "pdf";
+  if (isPdf && parsed?.from) {
+    // a PDF statement is the final word for its dates: drop CSV lines for those days, and any earlier copy of this same period
+    cur = cur.filter(t => !(t.date >= parsed.from && t.date <= parsed.to && (!isPdfSrc(t.src) || a.files?.[t.src]?.from === parsed.from)));
+    cur.push(...clean);
+  } else {
+    const pdfRanges = Object.values(a.files || {}).filter(f => f.kind === "pdf");
+    const have = {};
+    for (const t of cur) { const k = [t.date, t.desc, t.amount].join("|"); have[k] = (have[k] || 0) + 1; }
+    const mine = {};
+    for (const r of clean) {
+      if (pdfRanges.some(f => r.date >= f.from && r.date <= f.to)) continue;
+      const k = [r.date, r.desc, r.amount].join("|");
+      mine[k] = (mine[k] || 0) + 1;
+      if (mine[k] > (have[k] || 0)) { cur.push(r); have[k] = mine[k]; }
+    }
+  }
+  return cur.sort((x, y) => y.date.localeCompare(x.date));
 }
 
 let pdfjsLoad;
@@ -502,7 +602,7 @@ function openAccount(a) {
       <button class="btn" value="cancel" formnovalidate>Cancel</button><button class="btn primary" value="save">${isNew ? "Add" : "Save"}</button></div></form>`);
   if ($("#delAcct")) $("#delAcct").onclick = () => {
     if (!confirm(`Delete ${a.name}? Its balance and statement checklist go too.`)) return;
-    touch(a, { deleted: true }); $("#dlg").close(); if ($("#detail").open) $("#detail").close(); render(); toast("Deleted");
+    touch(a, { deleted: true }); $("#dlg").close(); location.hash = "accounts"; render(); toast("Deleted");
   };
   form.onsubmit = e => {
     if (e.submitter?.value !== "save") return;
