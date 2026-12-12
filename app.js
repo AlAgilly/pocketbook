@@ -41,7 +41,7 @@ async function doSync(manual) {
     await Store.set("settings", settings);
     setSyncText("Synced " + new Date().toLocaleTimeString([], { hour: "numeric", minute: "2-digit" }));
     if (manual) toast("Synced");
-    render();
+    refresh();
   } catch (e) {
     settings.lastError = e.message; Store.set("settings", settings);
     setSyncText("Sync failed");
@@ -121,73 +121,350 @@ function emptyView(title) { return el => { el.innerHTML = `<h1>${title}</h1><div
 window.addEventListener("hashchange", () => { render(); $("#main").focus({ preventScroll: true }); window.scrollTo(0, 0); });
 
 // ------------------------------------------------------------------ accounts tab
-function accountsView(el) {
-  const list = accounts();
-  const withBal = list.filter(a => a.balance != null);
-  const assets = withBal.filter(a => a.balance > 0).reduce((s, a) => s + a.balance, 0);
-  const owed = withBal.filter(a => a.balance < 0).reduce((s, a) => s + a.balance, 0);
-  const missingAll = list.reduce((s, a) => s + periods(a).filter(p => !a.have?.[p]).length, 0);
+const ICONS = {
+  bank: '<path d="M3 10l9-6 9 6M5 10v8m4-8v8m6-8v8m4-8v8M3 20h18"/>',
+  credit: '<rect x="3" y="6" width="18" height="12" rx="2"/><path d="M3 10h18"/>',
+  invest: '<path d="M4 18l5-5 4 3 7-8M15 8h5v5"/>',
+  loan: '<path d="M2 9l10-5 10 5-10 5zM6 11v5c3 2 9 2 12 0v-5"/>',
+  school: '<path d="M4 5h11a3 3 0 013 3v11H7a3 3 0 01-3-3zM4 16a3 3 0 013-3h11"/>',
+  tax: '<path d="M6 3h12v18l-3-2-3 2-3-2-3 2zM9 8h6M9 12h6"/>',
+  other: '<path d="M4 7h14a2 2 0 012 2v8a2 2 0 01-2 2H4zM4 7V6a2 2 0 012-2h10M16 13h.01"/>',
+};
+const icon = (t, cls = "") => `<svg class="ico ${cls}" viewBox="0 0 24 24">${ICONS[t] || ICONS.other}</svg>`;
+const GROUPS = [
+  { key: "bank", title: "Bank Accounts", types: ["bank"] },
+  { key: "credit", title: "Credit Cards", types: ["credit"] },
+  { key: "other", title: "Other Accounts", types: ["invest", "loan", "school", "tax", "other"] },
+];
+const hidden = () => localStorage.getItem("pb-hide") === "1";
+const amt = v => hidden() ? "••••" : money(v);
 
-  el.innerHTML = `<div class="page-head"><h1>Accounts</h1><div class="spacer"></div>
-      <button class="btn ghost" id="syncBtn" title="Sync between devices">⟳ <span class="sync-text">${settings.sync ? "Sync" : "Set up sync"}</span></button>
-      <button class="btn primary" id="addAcct">＋ Add account</button></div>
-    ${list.length ? `
-    <div class="tiles">
-      <div class="tile"><div class="label">Net worth</div><div class="value num">${money(assets + owed)}</div><div class="sub">${withBal.length} of ${list.length} accounts have a balance</div></div>
-      <div class="tile"><div class="label">Assets</div><div class="value num">${money(assets)}</div></div>
-      <div class="tile"><div class="label">Owed</div><div class="value num">${money(-owed)}</div></div>
-      <div class="tile"><div class="label">Missing statements</div><div class="value num">${missingAll}</div><div class="sub">across all accounts</div></div>
-    </div>
-    <div class="acct-list">${list.map(acctHTML).join("")}</div>`
-    : `<div class="empty"><p><b>No accounts yet.</b></p>
-        <p>${settings.sync ? "Sync to load your accounts, or add one." : "Set up sync to load your accounts from your finance-data repo, or add one yourself."}</p>
-        <div class="row-gap" style="justify-content:center"><button class="btn primary" id="emptySync">${settings.sync ? "Sync now" : "Set up sync"}</button><button class="btn" id="emptyAdd">＋ Add account</button></div></div>`}`;
-
-  $("#addAcct").onclick = () => openAccount(null);
-  $("#syncBtn").onclick = () => (settings.sync ? doSync(true) : openSync());
-  $("#syncBtn").oncontextmenu = e => { e.preventDefault(); openSync(); };
-  if ($("#emptySync")) $("#emptySync").onclick = () => (settings.sync ? doSync(true) : openSync());
-  if ($("#emptyAdd")) $("#emptyAdd").onclick = () => openAccount(null);
-  $$("[data-edit]", el).forEach(b => b.onclick = () => openAccount(S.accounts[b.dataset.edit]));
-  $$("[data-bal]", el).forEach(b => b.onclick = () => setBalance(S.accounts[b.dataset.bal]));
-  $$("[data-chip]", el).forEach(b => b.onclick = () => { ui.open = ui.open === b.dataset.chip ? null : b.dataset.chip; accountsView(el); });
-  $$("[data-go]", el).forEach(b => b.onclick = () => window.open(b.dataset.go, "_blank", "noopener"));
-  $$("[data-mark]", el).forEach(b => b.onclick = () => {
-    const [id, p] = b.dataset.mark.split("|"), a = S.accounts[id];
-    const have = { ...(a.have || {}) };
-    if (b.dataset.v === "1") have[p] = true; else delete have[p];
-    touch(a, { have }); ui.open = null; accountsView(el);
-    toast(b.dataset.v === "1" ? `${periodText(a, p)} marked as saved` : `${periodText(a, p)} marked as missing`);
-  });
-  setSyncText(settings.sync ? (settings.lastError ? "Sync failed" : settings.lastSync ? "Synced " + new Date(settings.lastSync).toLocaleTimeString([], { hour: "numeric", minute: "2-digit" }) : "Sync") : "Set up sync");
+/** the balance an account had on a given day, from its history (null if unknown) */
+function balanceOn(a, d) {
+  const h = (a.history || []).filter(x => x.d <= d).sort((x, y) => x.d.localeCompare(y.d));
+  if (h.length) return h[h.length - 1].v;
+  return a.balance != null && a.asOf && a.asOf <= d ? a.balance : null;
+}
+function setBal(a, v, note) {
+  const history = [...(a.history || []).filter(x => x.d !== today()), { d: today(), v, ...(note ? { note } : {}) }];
+  touch(a, { balance: v, asOf: today(), balanceSource: "manual", history });
 }
 
-function acctHTML(a) {
-  const ps = periods(a);
-  const missing = ps.filter(p => !a.have?.[p]);
-  const inst = INST[a.inst] || INST.other;
-  const openP = ui.open && ui.open.startsWith(a.id + "|") ? ui.open.split("|")[1] : null;
-  const url = a.url || inst.url;
-  return `<section class="card acct">
-    <div class="acct-head">
-      <div class="acct-id"><div class="acct-name">${esc(a.name)}</div><div class="muted small">${TYPES[a.type]?.label || "Account"} · ${esc(inst.name)}</div></div>
-      <button class="acct-bal" data-bal="${a.id}" title="Update balance">
-        ${a.balance == null ? `<span class="set-bal">Set balance</span>` : `<span class="num ${a.balance < 0 ? "neg" : ""}">${money(a.balance)}</span>`}
-        <span class="muted small">${a.balance == null ? "" : (a.balanceSource === "manual" ? "updated " : "as of ") + dateText(a.asOf)}</span></button>
+function accountsView(el) {
+  const list = accounts().filter(a => !a.hidden);
+  const known = list.filter(a => a.balance != null);
+  const total = known.reduce((s, a) => s + a.balance, 0);
+  const owed = known.filter(a => a.balance < 0).reduce((s, a) => s - a.balance, 0);
+  // change since a month ago, for accounts whose balance we knew back then
+  const cut = new Date(Date.now() - 30 * 864e5).toISOString().slice(0, 10);
+  let then = 0, now = 0, n = 0;
+  for (const a of known) { const b = balanceOn(a, cut); if (b != null && a.asOf > cut) { then += b; now += a.balance; n++; } }
+  const change = n ? now - then : null;
+  const latest = known.reduce((m, a) => (a.asOf > m ? a.asOf : m), "");
+
+  el.innerHTML = `
+    <div class="acc-head">
+      <div><h1>Accounts</h1><p class="sub">Manage your money in one place.</p></div>
+      <button class="plus" id="addAcct" aria-label="Add account">${'<svg viewBox="0 0 24 24"><path d="M12 5v14M5 12h14"/></svg>'}</button>
     </div>
-    <div class="stmts">
-      <div class="stmts-head small"><b>Statements</b> <span class="muted">${ps.length ? (missing.length ? `${missing.length} of ${ps.length} missing` : "all saved ✓") : "none expected yet"}</span></div>
-      <div class="chips">${ps.map(p => `<button class="chip ${a.have?.[p] ? "have" : "miss"} ${openP === p ? "on" : ""}" data-chip="${a.id}|${p}" title="${a.have?.[p] ? "Saved" : "Missing — tap to download"}">${a.have?.[p] ? "✓" : "⬇"} ${esc(periodText(a, p))}</button>`).join("")}</div>
+    <section class="hero">
+      <div class="hero-l">
+        <div class="hero-label">Total Balance <button class="eye" id="eye" aria-label="${hidden() ? "Show" : "Hide"} amounts">${hidden()
+          ? '<svg viewBox="0 0 24 24"><path d="M3 3l18 18M10.6 6.1A9.6 9.6 0 0112 6c5 0 9 6 9 6a16 16 0 01-3.3 3.8M6.2 7.6C4 9.2 3 12 3 12s4 6 9 6a8.6 8.6 0 004.1-1M9.9 9.9a3 3 0 004.2 4.2"/></svg>'
+          : '<svg viewBox="0 0 24 24"><path d="M2 12s4-7 10-7 10 7 10 7-4 7-10 7S2 12 2 12z"/><circle cx="12" cy="12" r="3"/></svg>'}</button></div>
+        <div class="hero-amt num">${known.length ? amt(total) : "—"}</div>
+        <div class="hero-foot">${owed ? `after ${amt(owed)} owed on cards, loans &amp; taxes` : "&nbsp;"}</div>
+      </div>
+      ${change != null && Math.abs(change) >= 0.01 ? `<div class="hero-pill"><svg viewBox="0 0 24 24"><path d="${change >= 0 ? "M3 17l6-6 4 4 8-8M15 7h6v6" : "M3 7l6 6 4-4 8 8M15 17h6v-6"}"/></svg>
+          <div><b class="num">${change >= 0 ? "+" : "−"}${hidden() ? "••••" : fmt.format(Math.abs(change))}</b><span>from last month</span></div></div>`
+        : latest ? `<div class="hero-pill quiet"><div><b>As of</b><span>${dateText(latest)}</span></div></div>` : ""}
+    </section>
+    <div class="actions">
+      <button class="action" id="aAdd"><svg viewBox="0 0 24 24"><path d="M12 5v14M5 12h14"/></svg><span>Add Account</span></button>
+      <button class="action" id="aTransfer"><svg viewBox="0 0 24 24"><path d="M4 8h14l-3-3M20 16H6l3 3"/></svg><span>Transfer</span></button>
+      <button class="action" id="aUpdate"><svg viewBox="0 0 24 24"><path d="M4 20h4L19 9l-4-4L4 16zM14 6l4 4"/></svg><span>Update Balance</span></button>
+      <button class="action" id="aManage"><svg viewBox="0 0 24 24"><circle cx="12" cy="12" r="3"/><path d="M12 2v3m0 14v3M2 12h3m14 0h3M4.9 4.9l2.1 2.1m10 10l2.1 2.1M4.9 19.1L7 17m10-10l2.1-2.1"/></svg><span>Manage</span></button>
+    </div>
+    ${list.length ? GROUPS.map(g => {
+      const items = list.filter(a => g.types.includes(a.type));
+      if (!items.length) return "";
+      const sum = items.filter(a => a.balance != null).reduce((s, a) => s + a.balance, 0);
+      const closed = (ui.closed || []).includes(g.key);
+      return `<section class="group ${closed ? "closed" : ""}">
+        <button class="group-head" data-group="${g.key}" aria-expanded="${!closed}"><span>${g.title}</span>
+          <span class="num">${g.key === "credit" ? amt(Math.abs(sum)) : amt(sum)}<svg class="chev" viewBox="0 0 24 24"><path d="M6 9l6 6 6-6"/></svg></span></button>
+        ${closed ? "" : `<div class="rows">${items.map(rowHTML).join("")}</div>`}
+      </section>`;
+    }).join("") : `<div class="empty"><p><b>No accounts yet.</b></p><p>${settings.sync ? "Sync to load your accounts, or add one." : "Set up sync (Manage) to load your accounts from finance-data, or add one yourself."}</p>
+        <div class="row-gap" style="justify-content:center"><button class="btn primary" id="emptySync">${settings.sync ? "Sync now" : "Set up sync"}</button></div></div>`}
+    <p class="sync-line muted small"><span class="sync-text"></span></p>`;
+
+  $("#addAcct").onclick = $("#aAdd").onclick = () => openAccount(null);
+  $("#aTransfer").onclick = openTransfer;
+  $("#aUpdate").onclick = openUpdate;
+  $("#aManage").onclick = openManage;
+  $("#eye").onclick = () => { localStorage.setItem("pb-hide", hidden() ? "0" : "1"); render(); };
+  if ($("#emptySync")) $("#emptySync").onclick = () => (settings.sync ? doSync(true) : openSync());
+  $$("[data-group]", el).forEach(b => b.onclick = () => {
+    const c = new Set(ui.closed || []); c.has(b.dataset.group) ? c.delete(b.dataset.group) : c.add(b.dataset.group);
+    ui.closed = [...c]; render();
+  });
+  $$("[data-acct]", el).forEach(r => r.onclick = () => openDetail(r.dataset.acct));
+  setSyncText(syncStatus());
+}
+const syncStatus = () => settings.sync ? (settings.lastError ? "Sync problem — open Manage" : settings.lastSync ? "Synced " + new Date(settings.lastSync).toLocaleString([], { month: "short", day: "numeric", hour: "numeric", minute: "2-digit" }) : "Sync on") : "Sync is off on this device";
+
+function rowHTML(a) {
+  const missing = periods(a).filter(p => !a.have?.[p]).length;
+  const inst = INST[a.inst] || INST.other;
+  const owed = a.balance != null && a.balance < 0 ? -a.balance : 0;
+  const limit = a.type === "credit" && a.limit ? a.limit : 0;
+  const pct = limit ? Math.min(100, Math.round((owed / limit) * 100)) : 0;
+  const sub = a.note || [inst.name, a.balance == null ? "balance not set" : `as of ${dateText(a.asOf)}`].join(" · ");
+  return `<button class="row" data-acct="${a.id}">
+    <span class="row-ico">${icon(a.type)}</span>
+    <span class="row-main">
+      <span class="row-name">${esc(a.name)}${missing ? `<span class="dot" title="${missing} statement${missing > 1 ? "s" : ""} missing"></span>` : ""}</span>
+      <span class="row-sub">${limit ? `${amt(owed)} / ${amt(limit)}` : esc(sub)}</span>
+      ${limit ? `<span class="bar"><span style="width:${pct}%"></span></span>` : ""}
+    </span>
+    <span class="row-r"><span class="row-amt num ${a.balance < 0 ? "neg" : ""}">${a.balance == null ? `<span class="muted">—</span>` : a.type === "credit" ? amt(owed) : amt(a.balance)}</span>
+      ${limit ? `<span class="muted small">${pct}%</span>` : ""}</span>
+    <svg class="chev-r" viewBox="0 0 24 24"><path d="M9 6l6 6-6 6"/></svg>
+  </button>`;
+}
+
+// ------------------------------------------------------------------ account detail (statements live here)
+function openDetail(id) {
+  const d = $("#detail");
+  ui.detail = id;
+  renderDetail();
+  if (!d.open) d.showModal();
+  d.onclose = () => { ui.detail = null; ui.open = null; };
+}
+function renderDetail() {
+  const d = $("#detail"), a = S.accounts[ui.detail];
+  if (!a) { if (d.open) d.close(); return; }
+  const inst = INST[a.inst] || INST.other;
+  const ps = periods(a), missing = ps.filter(p => !a.have?.[p]);
+  const openP = ui.open;
+  const url = a.url || inst.url;
+  d.innerHTML = `<div class="det">
+    <div class="det-head">
+      <button class="icon-btn" id="dClose" aria-label="Back"><svg class="ico" viewBox="0 0 24 24"><path d="M15 6l-6 6 6 6"/></svg></button>
+      <div class="det-title"><span class="row-ico">${icon(a.type)}</span><div><h2>${esc(a.name)}</h2><div class="muted small">${TYPES[a.type]?.label || "Account"} · ${esc(inst.name)}</div></div></div>
+      <button class="btn small ghost" id="dEdit">Edit</button>
+    </div>
+    <button class="det-bal" id="dBal">
+      <span class="muted small">${a.type === "credit" ? "Owed" : "Balance"}</span>
+      <span class="num big ${a.balance < 0 && a.type !== "credit" ? "neg" : ""}">${a.balance == null ? "Set balance" : a.type === "credit" ? amt(-a.balance) : amt(a.balance)}</span>
+      <span class="muted small">${a.balance == null ? "tap to enter it" : (a.balanceSource === "manual" ? "updated " : "from statement, ") + dateText(a.asOf) + " · tap to update"}</span>
+    </button>
+    <section class="det-sec">
+      <div class="det-sec-head"><b>Statements</b><span class="muted small">${ps.length ? (missing.length ? `${missing.length} of ${ps.length} missing` : "all saved") : "none expected yet"}</span></div>
+      <div class="chips">${ps.slice().reverse().map(p => `<button class="chip ${a.have?.[p] ? "have" : "miss"} ${openP === p ? "on" : ""}" data-chip="${p}">${a.have?.[p] ? (filesFor(a, p).length ? "📄" : "✓") : "⬇"} ${esc(periodText(a, p))}</button>`).join("")}</div>
       ${openP ? `<div class="chip-panel">${a.have?.[openP]
-        ? `<div class="small"><b>${esc(periodText(a, openP))}</b> is saved.</div><div class="row-gap"><button class="btn small ghost" data-mark="${a.id}|${openP}" data-v="0">Mark as missing</button></div>`
+        ? (() => { const fs = filesFor(a, openP); return `<div class="small"><b>${esc(periodText(a, openP))}</b> is saved.</div>
+            ${fs.length ? `<div class="file-list">${fs.map(f => `<button class="file" data-view="${f.id}"><span class="file-ico">${f.kind === "pdf" ? "PDF" : f.kind === "csv" ? "CSV" : "FILE"}</span><span><b>View statement</b><br><span class="muted small">${esc(f.name)}</span></span></button>`).join("")}</div>`
+              : `<p class="muted small" style="margin:0">No file stored for it yet — add one to open it here.</p>`}
+            <div class="row-gap"><label class="btn small">⬆ ${fs.length ? "Add another file" : "Add the file"}<input type="file" hidden accept=".pdf,.csv,.png,.jpg,.jpeg,application/pdf,text/csv,image/*" data-upload></label>
+              <button class="btn small ghost" data-mark="0">Mark as missing</button></div>`; })()
         : `<div class="small"><b>${esc(periodText(a, openP))}</b> — how to get it:</div>
            <ol class="steps small">${inst.steps(a, openP).map(s => `<li>${s}</li>`).join("")}</ol>
            <div class="row-gap">${(inst.links && !a.url ? inst.links : url ? [{ label: inst.name, url }] : []).map(l => `<button class="btn small primary" data-go="${esc(l.url)}">Open ${esc(l.label)} ↗</button>`).join("")}
-             <button class="btn small" data-mark="${a.id}|${openP}" data-v="1">✓ I've saved it</button></div>
-           ${!a.url && url ? `<p class="muted small">Tip: once you're signed in and on the download page, paste its address into this account's <b>Edit › Statement page</b> to jump straight there next time.</p>` : ""}`}</div>` : ""}
-    </div>
-    <div class="acct-foot"><button class="btn small ghost" data-edit="${a.id}">Edit</button></div>
-  </section>`;
+             <label class="btn small">⬆ Upload it<input type="file" hidden accept=".pdf,.csv,.png,.jpg,.jpeg,application/pdf,text/csv,image/*" data-upload></label>
+             <button class="btn small ghost" data-mark="1">✓ Saved elsewhere</button></div>
+           ${!a.url && url ? `<p class="muted small" style="margin:0">Tip: once you're signed in and on the download page, paste its address into <b>Edit › Statement page</b> to jump straight there next time.</p>` : ""}`}</div>` : ""}
+    </section>
+    ${(a.history || []).length ? `<section class="det-sec"><div class="det-sec-head"><b>Balance history</b></div>
+      <div class="hist">${(a.history || []).slice().sort((x, y) => y.d.localeCompare(x.d)).slice(0, 12).map(h => `<div><span>${dateText(h.d)}${h.note ? ` <span class="muted small">· ${esc(h.note)}</span>` : ""}</span><span class="num">${a.type === "credit" ? amt(-h.v) : amt(h.v)}</span></div>`).join("")}</div></section>` : ""}
+  </div>`;
+  $("#dClose").onclick = () => d.close();
+  $("#dEdit").onclick = () => openAccount(a);
+  $("#dBal").onclick = () => setBalance(a);
+  $$("[data-chip]", d).forEach(b => b.onclick = () => { ui.open = ui.open === b.dataset.chip ? null : b.dataset.chip; renderDetail(); });
+  $$("[data-go]", d).forEach(b => b.onclick = () => window.open(b.dataset.go, "_blank", "noopener"));
+  $$("[data-view]", d).forEach(b => b.onclick = () => viewFile(a, b.dataset.view, openP));
+  $$("[data-upload]", d).forEach(inp => inp.onchange = () => { if (inp.files[0]) uploadStatement(a, openP, inp.files[0]); });
+  $$("[data-mark]", d).forEach(b => b.onclick = () => {
+    const have = { ...(a.have || {}) };
+    if (b.dataset.mark === "1") have[openP] = true; else delete have[openP];
+    touch(a, { have }); toast(b.dataset.mark === "1" ? `${periodText(a, openP)} marked as saved` : `${periodText(a, openP)} marked as missing`);
+    ui.open = null; refresh();
+  });
+}
+/** redraw the page and, if it's open, the account sheet */
+function refresh() { render(); if (ui.detail && $("#detail").open) renderDetail(); }
+
+// ------------------------------------------------------------------ quick actions
+function openTransfer() {
+  const list = accounts().filter(a => !a.hidden);
+  if (list.length < 2) return toast("Add at least two accounts first");
+  const opts = sel => list.map(a => `<option value="${a.id}" ${a.id === sel ? "selected" : ""}>${esc(a.name)}</option>`).join("");
+  const form = dialog(`<form class="dlg" method="dialog">
+    <div class="dlg-head"><h2>Transfer</h2><button class="icon-btn" value="cancel" formnovalidate aria-label="Close">✕</button></div>
+    <p class="muted small" style="margin:0">Record money you moved between your accounts — both balances update.</p>
+    <label class="field">From<select name="from">${opts(list[0].id)}</select></label>
+    <label class="field">To<select name="to">${opts(list[1].id)}</select></label>
+    <label class="field">Amount<input type="number" name="amount" step="0.01" min="0.01" required inputmode="decimal"></label>
+    <div class="dlg-foot"><button class="btn" value="cancel" formnovalidate>Cancel</button><button class="btn primary" value="save">Transfer</button></div></form>`);
+  form.onsubmit = e => {
+    if (e.submitter?.value !== "save") return;
+    const from = S.accounts[form.from.value], to = S.accounts[form.to.value], n = Math.abs(parseFloat(form.amount.value));
+    if (from.id === to.id || !n) { e.preventDefault(); toast("Pick two different accounts and an amount"); return; }
+    if (from.balance == null || to.balance == null) { e.preventDefault(); toast("Both accounts need a balance first"); return; }
+    setBal(from, Math.round((from.balance - n) * 100) / 100, `transfer to ${to.name}`);
+    setBal(S.accounts[to.id], Math.round((to.balance + n) * 100) / 100, `transfer from ${from.name}`);
+    refresh(); toast(`Moved ${money(n)}`);
+  };
+}
+function openUpdate() {
+  const list = accounts().filter(a => !a.hidden);
+  if (!list.length) return toast("Add an account first");
+  const form = dialog(`<form class="dlg" method="dialog">
+    <div class="dlg-head"><h2>Update balance</h2><button class="icon-btn" value="cancel" formnovalidate aria-label="Close">✕</button></div>
+    <label class="field">Account<select name="acct">${list.map(a => `<option value="${a.id}">${esc(a.name)}${a.balance == null ? " (not set)" : ""}</option>`).join("")}</select></label>
+    <label class="field"><span id="uLab">Balance</span><input type="number" name="amount" step="0.01" required inputmode="decimal"></label>
+    <div class="dlg-foot"><button class="btn" value="cancel" formnovalidate>Cancel</button><button class="btn primary" value="save">Save</button></div></form>`);
+  const fill = () => { const a = S.accounts[form.acct.value]; const owed = TYPES[a.type]?.owed; $("#uLab").textContent = owed ? "Amount owed" : "Balance"; form.amount.value = a.balance == null ? "" : Math.abs(a.balance).toFixed(2); };
+  form.acct.onchange = fill; fill();
+  form.onsubmit = e => {
+    if (e.submitter?.value !== "save") return;
+    const a = S.accounts[form.acct.value], n = parseFloat(form.amount.value);
+    if (isNaN(n)) { e.preventDefault(); return; }
+    setBal(a, TYPES[a.type]?.owed ? -Math.abs(n) : n); refresh(); toast("Balance updated");
+  };
+}
+function openManage() {
+  const list = accounts();
+  const form = dialog(`<form class="dlg" method="dialog">
+    <div class="dlg-head"><h2>Manage</h2><button class="icon-btn" value="cancel" formnovalidate aria-label="Close">✕</button></div>
+    <div class="manage">${list.map(a => `<div class="m-row"><span class="row-ico">${icon(a.type)}</span><span class="m-name">${esc(a.name)}<br><span class="muted small">${TYPES[a.type]?.label}${a.hidden ? " · hidden" : ""}</span></span>
+      <button type="button" class="btn small ghost" data-hide="${a.id}">${a.hidden ? "Show" : "Hide"}</button><button type="button" class="btn small" data-medit="${a.id}">Edit</button></div>`).join("")}</div>
+    <div class="m-sync"><div><b>Sync between devices</b><div class="muted small">${esc(syncStatus())}${settings.sync ? ` · ${esc(settings.sync.repo)}` : ""}</div></div>
+      <div class="row-gap">${settings.sync ? `<button type="button" class="btn small" id="mSyncNow">Sync now</button>` : ""}<button type="button" class="btn small ghost" id="mSync">${settings.sync ? "Settings" : "Set up"}</button></div></div>
+    <div class="dlg-foot"><button class="btn primary" value="cancel" formnovalidate>Done</button></div></form>`);
+  $$("[data-hide]", form).forEach(b => b.onclick = () => { const a = S.accounts[b.dataset.hide]; touch(a, { hidden: !a.hidden }); refresh(); openManage(); });
+  $$("[data-medit]", form).forEach(b => b.onclick = () => openAccount(S.accounts[b.dataset.medit]));
+  if ($("#mSyncNow")) $("#mSyncNow").onclick = () => { $("#dlg").close(); doSync(true); };
+  $("#mSync").onclick = openSync;
+}
+
+// ------------------------------------------------------------------ statement files
+/** first and last day a period covers */
+function periodRange(a, p) {
+  if (/^\d{4}$/.test(p)) return a.inst === "osap" ? [`${p}-08-01`, `${+p + 1}-07-31`] : [`${p}-01-01`, `${p}-12-31`];
+  const [y, m] = p.split("-").map(Number);
+  return [`${p}-01`, `${p}-${String(new Date(y, m, 0).getDate()).padStart(2, "0")}`];
+}
+/** files that cover a period, best match first (a statement ending in that month beats one that only overlaps it) */
+function filesFor(a, p) {
+  const [from, to] = periodRange(a, p);
+  return Object.entries(a.files || {}).map(([id, f]) => ({ id, ...f }))
+    .filter(f => !f.deleted && f.from <= to && f.to >= from)
+    .sort((x, y) => ((y.to >= from && y.to <= to) - (x.to >= from && x.to <= to)) || (x.to.localeCompare(y.to)));
+}
+
+function readCSV(text) {
+  text = text.replace(/^﻿/, "");
+  const rows = []; let row = [], cur = "", q = false;
+  for (let i = 0; i < text.length; i++) {
+    const c = text[i];
+    if (q) { if (c === '"') { if (text[i + 1] === '"') { cur += '"'; i++; } else q = false; } else cur += c; }
+    else if (c === '"') q = true;
+    else if (c === ",") { row.push(cur); cur = ""; }
+    else if (c === "\n" || c === "\r") { if (c === "\r" && text[i + 1] === "\n") i++; row.push(cur); rows.push(row); row = []; cur = ""; }
+    else cur += c;
+  }
+  if (cur || row.length) { row.push(cur); rows.push(row); }
+  return rows.filter(r => r.some(c => c.trim()));
+}
+function isoDate(v) {
+  v = String(v || "").trim(); let m;
+  if ((m = v.match(/^(\d{4})-(\d{2})-(\d{2})/))) return m.slice(1).join("-");
+  if ((m = v.match(/^(\d{1,2})\/(\d{1,2})\/(\d{4})$/))) return `${m[3]}-${m[1].padStart(2, "0")}-${m[2].padStart(2, "0")}`;
+  return null;
+}
+/** header (if any), rows, and which column holds the date */
+function csvInfo(text) {
+  const rows = readCSV(text);
+  const dateCol = r => r.findIndex(c => isoDate(c));
+  const first = rows.findIndex(r => dateCol(r) >= 0);
+  const header = first > 0 ? rows[first - 1] : null;
+  const body = rows.slice(Math.max(first, 0)).filter(r => dateCol(r) >= 0);
+  const dc = body.length ? dateCol(body[0]) : -1;
+  const dates = body.map(r => isoDate(r[dc])).filter(Boolean).sort();
+  return { header, body, dc, from: dates[0], to: dates[dates.length - 1] };
+}
+const slug = s => String(s).toLowerCase().replace(/\.[a-z0-9]+$/, "").replace(/[^a-z0-9]+/g, "-").replace(/^-|-$/g, "").slice(0, 60) || "statement";
+
+async function uploadStatement(a, p, file) {
+  const ext = (file.name.match(/\.([a-z0-9]+)$/i) || [])[1]?.toLowerCase() || "";
+  const kind = ext === "pdf" ? "pdf" : ext === "csv" ? "csv" : /^(png|jpe?g)$/.test(ext) ? "image" : "other";
+  let [from, to] = periodRange(a, p);
+  const buf = await file.arrayBuffer();
+  if (kind === "csv") { const info = csvInfo(new TextDecoder().decode(buf)); if (info.from) { from = info.from; to = info.to; } }
+  const fid = "f" + Date.now().toString(36);
+  const path = `statements/${a.id}/${from}_${to}_${slug(file.name)}${ext ? "." + ext : ""}`;
+  toast("Uploading…", 60000);
+  try {
+    await Store.putFile(settings.sync, path, buf);
+    const have = { ...(a.have || {}) };
+    have[p] = true;
+    if (kind === "csv") for (const q of periods(a)) { const [qf, qt] = periodRange(a, q); if (from <= qf && to >= qt) have[q] = true; }   // a download covering whole months ticks them all
+    touch(a, { have, files: { ...(a.files || {}), [fid]: { name: file.name, path, from, to, kind, size: buf.byteLength, at: Date.now() } } });
+    toast(settings.sync ? "Uploaded — it's on all your devices" : "Saved on this device (turn on sync to see it everywhere)", 5000);
+    refresh();
+  } catch (e) { toast(e.message, 7000); }
+}
+
+let pdfjsLoad;
+const loadPdfjs = () => (pdfjsLoad ||= import("https://cdn.jsdelivr.net/npm/pdfjs-dist@4.10.38/build/pdf.min.mjs").then(m => {
+  m.GlobalWorkerOptions.workerSrc = "https://cdn.jsdelivr.net/npm/pdfjs-dist@4.10.38/build/pdf.worker.min.mjs"; return m; }));
+
+async function viewFile(a, fid, p) {
+  const f = a.files[fid];
+  const d = $("#dlg");
+  d.classList.add("viewer");
+  d.innerHTML = `<div class="viewer-head"><div><b>${esc(a.name)}</b> · ${esc(periodText(a, p))}<div class="muted small">${esc(f.name)}</div></div>
+      <div class="row-gap"><a class="btn small" id="vDl" hidden>Download</a><button class="icon-btn" id="vClose" aria-label="Close">✕</button></div></div>
+    <div class="viewer-body" id="vBody"><p class="muted">Loading…</p></div>`;
+  d.onclose = () => { d.classList.remove("viewer"); if (d.dataset.url) URL.revokeObjectURL(d.dataset.url); };
+  $("#vClose").onclick = () => d.close();
+  d.showModal();
+  try {
+    const buf = await Store.getFile(settings.sync, f.path);
+    const type = f.kind === "pdf" ? "application/pdf" : f.kind === "csv" ? "text/csv" : f.kind === "image" ? "image/" + (f.name.match(/\.(\w+)$/)?.[1] || "png") : "application/octet-stream";
+    const url = URL.createObjectURL(new Blob([buf], { type }));
+    d.dataset.url = url;
+    Object.assign($("#vDl"), { href: url, download: f.name, hidden: false });
+    const body = $("#vBody");
+    if (f.kind === "csv") {
+      const info = csvInfo(new TextDecoder().decode(buf));
+      const [from, to] = periodRange(a, p);
+      const rows = info.body.filter(r => { const x = isoDate(r[info.dc]); return x >= from && x <= to; }).sort((x, y) => isoDate(x[info.dc]).localeCompare(isoDate(y[info.dc])));
+      const cols = info.header || (info.body[0]?.length === 5 ? ["Date", "Description", "Money out", "Money in", "Balance"] : null);
+      body.innerHTML = `<p class="muted small">${rows.length} line${rows.length === 1 ? "" : "s"} in ${esc(periodText(a, p))}${info.from ? ` · this file covers ${dateText(info.from)} – ${dateText(info.to)}` : ""}</p>
+        <div class="table-wrap"><table>${cols ? `<thead><tr>${cols.map(c => `<th>${esc(c)}</th>`).join("")}</tr></thead>` : ""}
+        <tbody>${rows.map(r => `<tr>${r.map((c, i) => `<td class="${/^-?[\d,]+\.\d\d$/.test(c.trim()) ? "r num" : ""}">${esc(i === info.dc ? dateText(isoDate(c)) : c)}</td>`).join("")}</tr>`).join("") || `<tr><td class="muted">Nothing in this period.</td></tr>`}</tbody></table></div>`;
+    } else if (f.kind === "pdf") {
+      const pdfjs = await loadPdfjs();
+      const doc = await pdfjs.getDocument({ data: new Uint8Array(buf.slice(0)) }).promise;
+      body.innerHTML = "";
+      const width = Math.min(body.clientWidth - 8, 900);
+      for (let n = 1; n <= doc.numPages; n++) {
+        const page = await doc.getPage(n);
+        const base = page.getViewport({ scale: 1 });
+        const scale = width / base.width, dpr = Math.min(2, window.devicePixelRatio || 1);
+        const vp = page.getViewport({ scale: scale * dpr });
+        const c = document.createElement("canvas");
+        c.width = vp.width; c.height = vp.height; c.style.width = width + "px"; c.className = "pdf-page";
+        body.appendChild(c);
+        await page.render({ canvasContext: c.getContext("2d"), viewport: vp }).promise;
+      }
+    } else if (f.kind === "image") body.innerHTML = `<img src="${url}" alt="${esc(f.name)}" class="pdf-page">`;
+    else body.innerHTML = `<p>This file type can't be shown here — use <b>Download</b>.</p>`;
+  } catch (e) { $("#vBody").innerHTML = `<p style="color:var(--bad)">${esc(e.message)}</p>`; }
 }
 
 // ------------------------------------------------------------------ dialogs
@@ -199,8 +476,8 @@ function setBalance(a) {
   if (v == null || !v.trim()) return;
   const n = parseFloat(v.replace(/[$,\s]/g, ""));
   if (isNaN(n)) return toast("That doesn't look like a number");
-  touch(a, { balance: owed ? -Math.abs(n) : n, asOf: today(), balanceSource: "manual" });
-  render(); toast("Balance updated");
+  setBal(a, owed ? -Math.abs(n) : n);
+  refresh(); toast("Balance updated");
 }
 
 function openAccount(a) {
@@ -209,6 +486,7 @@ function openAccount(a) {
   const form = dialog(`<form class="dlg" method="dialog">
     <div class="dlg-head"><h2>${isNew ? "Add account" : "Edit account"}</h2><button class="icon-btn" value="cancel" formnovalidate aria-label="Close">✕</button></div>
     <label class="field">Name<input type="text" name="name" value="${esc(a.name)}" required placeholder="e.g. TD Chequing"></label>
+    <label class="field">Description (optional)<input type="text" name="note" value="${esc(a.note || "")}" placeholder="e.g. Daily spending"></label>
     <div class="two">
       <label class="field">Type<select name="type">${Object.entries(TYPES).map(([k, t]) => `<option value="${k}" ${k === a.type ? "selected" : ""}>${t.label}</option>`).join("")}</select></label>
       <label class="field">Bank / provider<select name="inst">${Object.entries(INST).map(([k, i]) => `<option value="${k}" ${k === a.inst ? "selected" : ""}>${i.name}</option>`).join("")}</select></label>
@@ -218,12 +496,13 @@ function openAccount(a) {
       <label class="field">Track from<input type="text" name="start" value="${esc(a.start || "")}" placeholder="YYYY-MM or YYYY"></label>
     </div>
     <label class="field">Balance<input type="number" step="0.01" name="balance" value="${a.balance == null ? "" : Math.abs(a.balance).toFixed(2)}" placeholder="leave empty if unknown" inputmode="decimal"></label>
+    <label class="field">Credit limit (credit cards)<input type="number" step="0.01" name="limit" value="${a.limit || ""}" placeholder="optional" inputmode="decimal"></label>
     <label class="field">Statement page (optional)<input type="url" name="url" value="${esc(a.url || "")}" placeholder="where the download buttons should take you"></label>
     <div class="dlg-foot">${isNew ? "" : `<button type="button" class="btn danger left" id="delAcct">Delete</button>`}
       <button class="btn" value="cancel" formnovalidate>Cancel</button><button class="btn primary" value="save">${isNew ? "Add" : "Save"}</button></div></form>`);
   if ($("#delAcct")) $("#delAcct").onclick = () => {
     if (!confirm(`Delete ${a.name}? Its balance and statement checklist go too.`)) return;
-    touch(a, { deleted: true }); $("#dlg").close(); render(); toast("Deleted");
+    touch(a, { deleted: true }); $("#dlg").close(); if ($("#detail").open) $("#detail").close(); render(); toast("Deleted");
   };
   form.onsubmit = e => {
     if (e.submitter?.value !== "save") return;
@@ -232,9 +511,11 @@ function openAccount(a) {
     const n = bal ? Math.abs(parseFloat(bal)) : null;
     const newBal = n == null || isNaN(n) ? null : owed ? -n : n;
     const changed = newBal !== a.balance;
-    touch(a, { name: form.name.value.trim(), type: form.type.value, inst: form.inst.value, cadence: form.cadence.value, start: form.start.value.trim(), url: form.url.value.trim(),
-      balance: newBal, ...(changed ? { asOf: today(), balanceSource: "manual" } : {}) });
-    render(); toast(isNew ? "Account added" : "Saved");
+    touch(a, { name: form.name.value.trim(), note: form.note.value.trim(), type: form.type.value, inst: form.inst.value, cadence: form.cadence.value, start: form.start.value.trim(), url: form.url.value.trim(),
+      limit: form.limit && form.limit.value ? Math.abs(parseFloat(form.limit.value)) || null : (a.limit || null) });
+    if (changed && newBal != null) setBal(S.accounts[a.id], newBal);
+    else if (changed) touch(S.accounts[a.id], { balance: null, asOf: null });
+    refresh(); toast(isNew ? "Account added" : "Saved");
   };
 }
 

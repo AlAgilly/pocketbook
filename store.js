@@ -75,3 +75,28 @@ export async function sync(cfg, local) {
   }
   throw new Error("Sync kept conflicting — try again.");
 }
+
+// ---------------------------------------------------------------- statement files
+// Files live in the sync repo under statements/<account id>/; each device keeps a local copy once opened.
+const bufToB64 = buf => { const bytes = new Uint8Array(buf); let bin = ""; for (let i = 0; i < bytes.length; i += 0x8000) bin += String.fromCharCode(...bytes.subarray(i, i + 0x8000)); return btoa(bin); };
+
+export async function putFile(cfg, path, buf) {
+  await set("file:" + path, buf);
+  if (!cfg) return;
+  let sha;
+  const head = await gh(cfg, path);
+  if (head.status === 200) sha = (await head.json()).sha;
+  const r = await gh(cfg, path, { method: "PUT", body: JSON.stringify({ message: "Pocketbook: statement " + path.split("/").pop(), content: bufToB64(buf), sha }) });
+  if (!r.ok) throw new Error("Couldn't upload the file (GitHub " + r.status + ")");
+}
+
+export async function getFile(cfg, path) {
+  const local = await get("file:" + path);
+  if (local) return local;
+  if (!cfg) throw new Error("This file isn't on this device, and sync is off.");
+  const r = await gh(cfg, path, { headers: { Accept: "application/vnd.github.raw+json" } });
+  if (!r.ok) throw new Error("Couldn't fetch the file (GitHub " + r.status + ")");
+  const buf = await r.arrayBuffer();
+  await set("file:" + path, buf);
+  return buf;
+}
