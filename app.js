@@ -109,6 +109,9 @@ function accountList() {
   const set = new Set();
   for (const t of live()) { if (t.account) set.add(t.account); if (t.toAccount) set.add(t.toAccount); }
   for (const v of Object.values(S.rules.accounts || {})) set.add(v);
+  for (const k of Object.keys(S.accountMeta || {})) set.add(k);
+  for (const k of Object.keys(S.balances || {})) set.add(k);
+  for (const d of Object.values(S.docs || {})) if (!d.deleted) set.add(d.account);
   return [...set].filter(a => a && a !== UNLINKED).sort();
 }
 function catOptions(type, selected) {
@@ -986,7 +989,7 @@ function getSubs() {
   for (const x of list) x.display = seen[x.name] > 1 ? `${x.name} · ${money(x.amount)}` : x.name;
   return list;
 }
-const shortDate = d => new Date(d + "T12:00").toLocaleDateString("en-CA", { month: "short", day: "numeric" });
+const shortDate = d => new Date(d + "T12:00").toLocaleDateString("en-CA", { month: "short", day: "numeric", ...(d.slice(0, 4) !== today().slice(0, 4) && Math.abs(Date.parse(d) - Date.now()) > 120 * 864e5 ? { year: "numeric" } : {}) });
 
 function subsView(el) {
   const all = getSubs();
@@ -1426,6 +1429,13 @@ function applyStatementInfo(res) {
     const m = S.balances[b.account];
     if (!m || b.asOf >= m.asOf) S.balances[b.account] = { amount: b.amount, asOf: b.asOf, source: b.source || "", updatedAt: Date.now() };
   }
+  for (const d of res.docs || []) {
+    S.docs ||= {};
+    const id = "d" + E.hash(d.account + "|" + d.key);
+    S.docs[id] = { id, account: d.account, key: d.key, label: d.label, period: d.period, file: d.file || "", amount: d.amount ?? null, asOf: d.asOf || null, updatedAt: Date.now() };
+    const kind = docKind(d.account);
+    if (kind && !(S.accountMeta || {})[d.account]) setAcctMeta(d.account, { type: DOC_PRESETS[kind].type, preset: kind });
+  }
   for (const c of res.coverage || []) {
     if (!c.account || !c.from || !c.to) continue;
     const list = (S.coverage[c.account] ||= []);
@@ -1434,12 +1444,13 @@ function applyStatementInfo(res) {
   save();
 }
 
-const ACCT_TYPES = { bank: "Bank account", credit: "Credit card", invest: "Investment", cash: "Cash", other: "Other" };
+const ACCT_TYPES = { bank: "Bank account", credit: "Credit card", invest: "Investment", loan: "Student loan", school: "School account", tax: "Taxes", cash: "Cash", other: "Other" };
 function acctMeta(a) {
   const m = (S.accountMeta || {})[a] || {};
   const guess = /credit|card|mastercard|visa|pc financial|amex/i.test(a) ? "credit"
     : /tfsa|rrsp|fhsa|resp|invest|trade|crypto|^wealthsimple$/i.test(a) ? "invest" : /^cash$/i.test(a) ? "cash" : "bank";
-  return { type: m.type || guess, url: m.url || "", hidden: !!m.hidden };
+  const kind = m.preset || docKind(a);
+  return { type: m.type || (kind ? DOC_PRESETS[kind].type : guess), url: m.url || "", hidden: !!m.hidden, preset: kind || "", since: m.since || null };
 }
 function setAcctMeta(a, ch) {
   S.accountMeta ||= {};
@@ -1484,9 +1495,9 @@ function accountsView(el) {
   const lastTx = {};
   for (const t of txs) for (const a of [t.account, t.toAccount]) if (a && t.date > (lastTx[a] || "")) lastTx[a] = t.date;
   const all = accountList().filter(a => a !== "Unassigned");
-  const active = all.filter(a => !acctMeta(a).hidden && ((lastTx[a] || "") >= recent || (S.balances || {})[a] || items.some(i => i.origin === "planned" && (i.account === a || i.toAccount === a))));
+  const active = all.filter(a => !acctMeta(a).hidden && (acctMeta(a).preset || (lastTx[a] || "") >= recent || (S.balances || {})[a] || items.some(i => i.origin === "planned" && (i.account === a || i.toAccount === a))));
   const inactive = all.filter(a => !active.includes(a));
-  const order = { bank: 0, credit: 1, invest: 2, cash: 3, other: 4 };
+  const order = { bank: 0, credit: 1, invest: 2, loan: 3, school: 4, tax: 5, cash: 6, other: 7 };
   active.sort((x, y) => order[acctMeta(x).type] - order[acctMeta(y).type] || x.localeCompare(y));
 
   const info = active.map(a => {
@@ -1502,8 +1513,10 @@ function accountsView(el) {
     const ranges = (S.coverage || {})[a] || [];
     const mmMonths = [...new Set(txs.filter(t => (t.account === a || t.toAccount === a) && t.source === "mm").map(t => t.date.slice(0, 7)))];
     const first = txs.filter(t => t.account === a || t.toAccount === a).reduce((x, t) => (x < t.date ? x : t.date), "9");
-    const missing = ranges.length || bal ? E.missingMonths(ranges, { today: today(), start: first, extraMonths: mmMonths }) : [];
-    return { a, meta: acctMeta(a), bal, rows, change, soon, start, missing };
+    const meta = acctMeta(a);
+    const missing = !meta.preset && (ranges.length || bal) ? E.missingMonths(ranges, { today: today(), start: first, extraMonths: mmMonths }) : [];
+    const docs = meta.preset ? docStatus(a, meta) : null;
+    return { a, meta, bal, rows, change, soon, start, missing, docs };
   });
   const known = info.filter(x => x.bal);
   const sum = f => known.filter(f).reduce((s, x) => s + x.bal.amount, 0);
@@ -1513,7 +1526,7 @@ function accountsView(el) {
   const balText = x => x.bal ? signed(x.bal.amount) : "—";
   const asOfText = x => x.bal ? `${x.bal.manual ? "set" : "as of"} ${shortDate(x.bal.asOf)}` : "balance not set";
 
-  el.innerHTML = `<div class="page-head"><h1>Accounts</h1><div class="spacer"></div><button class="btn primary" id="addPlan">＋ Expected item</button></div>
+  el.innerHTML = `<div class="page-head"><h1>Accounts</h1><div class="spacer"></div><button class="btn" id="addAcct">＋ Account</button><button class="btn primary" id="addPlan">＋ Expected item</button></div>
     ${bannersHTML()}
     <div class="tiles">
       <div class="tile"><div class="label">Net worth</div><div class="value num">${signed(assets + debts)}</div><div class="sub">${known.length} of ${info.length} accounts have a balance</div></div>
@@ -1523,7 +1536,7 @@ function accountsView(el) {
     </div>
     <div class="acct-grid">${info.map(x => `
       <a class="acct-card" href="#accounts" data-jump="${esc(x.a)}">
-        <div class="acct-top"><span class="acct-type">${ACCT_TYPES[x.meta.type]}</span>${x.missing.length ? `<span class="acct-warn" title="${x.missing.length} month(s) of statements missing">${x.missing.length} missing</span>` : ""}</div>
+        <div class="acct-top"><span class="acct-type">${ACCT_TYPES[x.meta.type]}</span>${x.missing.length || x.docs?.missing.length ? `<span class="acct-warn" title="Statements or documents missing">${x.missing.length || x.docs.missing.length} missing</span>` : ""}</div>
         <div class="acct-name">${esc(x.a)}</div>
         <div class="acct-bal num ${x.bal && x.bal.amount < 0 ? "neg" : ""}">${balText(x)}</div>
         <div class="muted small">${asOfText(x)}</div>
@@ -1538,6 +1551,7 @@ function accountsView(el) {
       ${x.missing.length ? `<div class="missing"><div class="small"><b>Missing statements</b> <span class="muted">— download these to fill the gaps</span></div>
         <div class="miss-list">${x.missing.map(m => `<button class="btn small miss" data-dl="${esc(x.a)}" data-month="${m}">⬇ ${monthName(m, true)}</button>`).join("")}</div>
         <div class="dl-steps" hidden></div></div>` : ""}
+      ${x.docs ? docsHTML(x) : ""}
       <div class="exp-list">
         ${x.rows.length ? x.rows.map(({ it, next, eff }) => `
           <div class="exp ${next < today() ? "late" : ""}" data-item="${esc(it.id)}" role="button" tabindex="0">
@@ -1545,7 +1559,7 @@ function accountsView(el) {
             <span class="exp-main"><span class="exp-name">${esc(it.name)}</span>
               <span class="muted small">${it.label}${it.type === E.TRANSFER ? (eff > 0 ? ` · from ${esc(it.account)}` : ` · to ${esc(it.toAccount)}`) : ""}${it.variable ? " · varies" : ""}${it.origin === "planned" ? " · added by you" : ""}${next < today() ? " · not in statements yet" : ""}</span></span>
             <span class="exp-amt num ${eff > 0 ? "pos" : ""}">${eff > 0 ? "+" : "−"}${money(Math.abs(eff))}</span>
-          </div>`).join("") : `<p class="muted small" style="margin:6px 0">No repeating amounts found for this account yet.</p>`}
+          </div>`).join("") : (x.docs ? "" : `<p class="muted small" style="margin:6px 0">No repeating amounts found for this account yet.</p>`)}
       </div>
       <div class="row-gap" style="margin-top:8px">
         <button class="btn small ghost" data-add="${esc(x.a)}">＋ Add expected</button>
@@ -1559,6 +1573,15 @@ function accountsView(el) {
 
   bindBanners(el);
   $("#addPlan").onclick = () => openPlan(null, active[0]);
+  $("#addAcct").onclick = openAddAccount;
+  $$("[data-docget]", el).forEach(b => b.onclick = () => showDocSteps(b, b.dataset.docget, b.dataset.key, b.dataset.label));
+  $$("[data-dochave]", el).forEach(b => b.onclick = () => {
+    S.docs ||= {};
+    const a = b.dataset.dochave, key = b.dataset.key, id = "d" + E.hash(a + "|" + key);
+    S.docs[id] = { id, account: a, key, label: b.dataset.label, period: "", file: "", amount: null, asOf: null, manual: true, updatedAt: Date.now() };
+    save(); render(); toast("Marked as saved");
+  });
+  $$("[data-docdel]", el).forEach(b => b.onclick = () => { const x = S.docs[b.dataset.docdel]; if (x) { S.docs[x.id] = { ...x, deleted: true, updatedAt: Date.now() }; save(); render(); } });
   $$("[data-jump]", el).forEach(c => c.onclick = e => { e.preventDefault(); $(`#acct-${E.hash(c.dataset.jump)}`)?.scrollIntoView({ behavior: "smooth", block: "start" }); });
   $$("[data-add]", el).forEach(b => b.onclick = () => openPlan(null, b.dataset.add));
   $$("[data-setbal]", el).forEach(b => b.onclick = () => setBalance(b.dataset.setbal));
@@ -1625,18 +1648,19 @@ function setBalance(a) {
 }
 
 function openAcctSettings(a) {
-  const m = acctMeta(a), dlg = $("#editDlg"), bank = bankFor(a);
+  const m = acctMeta(a), dlg = $("#editDlg"), bank = m.preset ? { name: DOC_PRESETS[m.preset].name, url: DOC_PRESETS[m.preset].links[0].url } : bankFor(a);
   dlg.innerHTML = `<form class="dlg" method="dialog">
     <div class="dlg-head"><h2 style="margin:0">${esc(a)}</h2><button class="icon-btn" value="cancel" formnovalidate aria-label="Close">✕</button></div>
     <label class="field">Type<select name="type">${Object.entries(ACCT_TYPES).map(([k, l]) => `<option value="${k}" ${k === m.type ? "selected" : ""}>${l}</option>`).join("")}</select></label>
     <label class="field">Statement page (optional)<input type="url" name="url" value="${esc(m.url)}" placeholder="${esc(bank?.url || "https://…")}"></label>
     <p class="muted small" style="margin-top:-6px">Where the ⬇ buttons take you. Leave empty to use ${esc(bank?.name ? bank.name + "'s sign-in page" : "nothing")}.</p>
+    ${m.preset ? `<label class="field">Track documents from (year)<input type="number" name="since" min="2000" max="2100" value="${esc(String(m.since || defaultSince(a)))}"></label>` : ""}
     <label class="check"><input type="checkbox" name="hidden" ${m.hidden ? "checked" : ""}> Hide this account (closed or not used)</label>
     <div class="dlg-foot"><button class="btn" value="cancel" formnovalidate>Cancel</button><button class="btn primary" value="save">Save</button></div></form>`;
   const form = $("form", dlg);
   form.onsubmit = e => {
     if (e.submitter?.value !== "save") return;
-    setAcctMeta(a, { type: form.type.value, url: form.url.value.trim(), hidden: form.hidden.checked });
+    setAcctMeta(a, { type: form.type.value, url: form.url.value.trim(), hidden: form.hidden.checked, ...(form.since ? { since: +form.since.value || null } : {}) });
     render(); toast("Saved");
   };
   dlg.showModal();
@@ -1696,6 +1720,92 @@ function openPlan(it, acct) {
       amount: Math.round(amt * 100) / 100, freq: form.freq.value, next: form.next.value, category: type === E.TRANSFER ? "" : form.category.value, updatedAt: Date.now() };
     if (detected) hideDetected(); else save();
     render(); toast("Saved");
+  };
+  dlg.showModal();
+}
+
+
+// ---------------------------------------------------------- tax, school & student-loan accounts
+const DOC_PRESETS = {
+  cra: { name: "CRA (taxes)", type: "tax",
+    blurb: "Tax returns, notices of assessment and what you owe or are owed.",
+    links: [{ label: "CRA sign-in", url: "https://www.canada.ca/en/revenue-agency/services/e-services/cra-login-services.html" }],
+    steps: (key, label) => {
+      const y = key.split("-")[1];
+      return key.startsWith("noa") ? ["Sign in to <b>CRA My Account</b> (CRA user ID or your bank's Sign-In Partner).", `Go to <b>Tax returns</b> → year <b>${y}</b> → <b>View notice of assessment</b>.`, "Print / save it as PDF."]
+        : key.startsWith("return") ? ["Sign in to <b>CRA My Account</b>.", `Go to <b>Tax returns</b> → year <b>${y}</b> → <b>Proof of income statement</b> (the CRA's summary of your return), or save the return PDF from your tax software.`, "Save it as PDF."]
+        : ["Sign in to <b>CRA My Account</b>.", "Open <b>Accounts and payments</b> → <b>Statement of account</b> (or <b>Tax returns</b> → <b>Tax slips</b> for T4s).", "Save it as PDF."];
+    } },
+  york: { name: "York University", type: "school",
+    blurb: "Tuition, fees and payments on your York student account, plus T2202 tuition slips.",
+    links: [{ label: "York Student Financial Services", url: "https://students.yorku.ca/sfs" }, { label: "York tax forms (T2202)", url: "https://students.yorku.ca/sfs/tax-forms-and-filing" }],
+    steps: (key, label) => key.startsWith("t2202")
+      ? ["Open York's <b>Tax forms</b> page and sign in with <b>Passport York</b>.", `In the <b>Tax Form Module</b>, choose <b>${key.split("-")[1]}</b> and save the T2202 as PDF.`]
+      : ["Sign in with <b>Passport York</b> and open your <b>student account</b> (Student Financial Services → My Student Account / Student Financial Profile).", `Save or print the statement for <b>${label.split("· ")[1] || "this term"}</b> as PDF (Ctrl+P → Save as PDF works).`] },
+  osap: { name: "OSAP / NSLSC", type: "loan",
+    blurb: "OSAP funding each school year and your student loan balance with the NSLSC.",
+    links: [{ label: "OSAP account", url: "https://osap.gov.on.ca/" }, { label: "NSLSC (student loan)", url: "https://www.csnpe-nslsc.canada.ca/en/home" }],
+    steps: (key, label) => key.startsWith("osap")
+      ? ["Sign in to your <b>OSAP</b> account.", `Open the <b>${label.replace(" funding summary", "")}</b> application → <b>View funding</b> / <b>Funding summary</b>.`, "Save it as PDF (Ctrl+P → Save as PDF)."]
+      : ["Sign in to <b>NSLSC</b> through <b>My Service Canada Account</b> (GCKey or your bank's Sign-In Partner).", "From <b>My Dashboard</b>, open your loan balance / <b>statements</b> (My Account → My Funding shows the repayment schedule).", "Save it as PDF."] },
+};
+const docKind = a => Object.entries(E.DOC_ACCOUNTS).find(([, n]) => n === a)?.[0] || (S.accountMeta || {})[a]?.preset || null;
+function defaultSince(a) {
+  const ys = Object.values(S.docs || {}).filter(d => !d.deleted && d.account === a && /^\d{4}/.test(d.period)).map(d => +d.period.slice(0, 4));
+  return ys.length ? Math.min(...ys) : +today().slice(0, 4) - 3;
+}
+function docStatus(a, meta) {
+  const kind = meta.preset, since = meta.since || defaultSince(a);
+  const have = Object.values(S.docs || {}).filter(d => !d.deleted && d.account === a).sort((x, y) => (y.period || "").localeCompare(x.period || "") || x.label.localeCompare(y.label));
+  const keys = have.map(d => d.key);
+  const missing = E.expectedDocs(kind, since, today()).filter(x => !keys.some(k => k === x.key || k.startsWith(x.key + "-")));
+  return { kind, since, have, missing };
+}
+function docsHTML(x) {
+  const p = DOC_PRESETS[x.docs.kind];
+  return `<p class="muted small" style="margin:-4px 0 8px">${p.blurb} ${p.links.map(l => `<a href="${l.url}" target="_blank" rel="noopener">${l.label} ↗</a>`).join(" · ")}</p>
+    ${x.docs.missing.length ? `<div class="missing"><div class="small"><b>Missing documents</b> <span class="muted">since ${x.docs.since}</span></div>
+      <div class="miss-list">${x.docs.missing.map(m => `<span class="miss-doc"><button class="btn small miss" data-docget="${esc(x.a)}" data-key="${m.key}" data-label="${esc(m.label)}">⬇ ${esc(m.label)}</button><button class="icon-btn small-x" title="I have this one" data-dochave="${esc(x.a)}" data-key="${m.key}" data-label="${esc(m.label)}">✓</button></span>`).join("")}</div>
+      <div class="dl-steps" hidden></div></div>` : `<p class="small" style="color:var(--good)">✓ All documents since ${x.docs.since} are saved.</p>`}
+    ${x.docs.have.length ? `<details class="small" style="margin-bottom:8px"><summary class="muted">Saved documents (${x.docs.have.length})</summary>
+      <div class="doc-list">${x.docs.have.map(d => `<div class="doc"><span>${esc(d.label)}${d.file ? ` <span class="muted">· ${esc(d.file)}</span>` : d.manual ? ` <span class="muted">· marked by you</span>` : ""}</span>
+        <span>${d.amount != null ? `<span class="num ${d.amount < 0 ? "neg" : ""}">${d.amount < 0 ? "owing " : "credit "}${money(Math.abs(d.amount))}</span>` : ""}<button class="icon-btn" title="Remove" data-docdel="${d.id}">✕</button></span></div>`).join("")}</div></details>` : ""}`;
+}
+function showDocSteps(btn, a, key, label) {
+  const meta = acctMeta(a), p = DOC_PRESETS[meta.preset];
+  const link = meta.url || (key.startsWith("t2202") ? p.links[1]?.url : key.startsWith("nslsc") ? p.links[1]?.url : p.links[0].url) || p.links[0].url;
+  window.open(link, "_blank", "noopener");
+  const box = btn.closest(".missing").querySelector(".dl-steps");
+  box.hidden = false;
+  box.innerHTML = `<div class="small"><b>${esc(label)}</b> — opened ${esc(new URL(link).hostname)} in a new tab.</div>
+    <ol class="steps small">${p.steps(key, label).map(s => `<li>${s}</li>`).join("")}<li>Save the PDF into <b>Documents › Work › Bank Statements</b> — Pocketbook recognises it and ticks it off.</li></ol>
+    <div class="row-gap"><a class="btn small" href="${esc(link)}" target="_blank" rel="noopener">Open again</a><button class="btn small ghost" data-close>Close</button></div>`;
+  $$(".miss", btn.closest(".miss-list")).forEach(b => b.classList.toggle("on", b === btn));
+  $("[data-close]", box).onclick = () => { box.hidden = true; btn.classList.remove("on"); };
+}
+function openAddAccount() {
+  const dlg = $("#editDlg");
+  const have = new Set(accountList());
+  dlg.innerHTML = `<form class="dlg" method="dialog">
+    <div class="dlg-head"><h2 style="margin:0">Add an account</h2><button class="icon-btn" value="cancel" formnovalidate aria-label="Close">✕</button></div>
+    <div class="stack" style="gap:8px">${Object.entries(DOC_PRESETS).map(([k, p]) => `<button type="button" class="btn preset" data-preset="${k}" ${have.has(p.name) ? "disabled" : ""}>
+      <span><b>${esc(p.name)}</b><br><span class="muted small">${have.has(p.name) ? "Already added" : esc(p.blurb)}</span></span></button>`).join("")}</div>
+    <label class="field">Or another account (name)<input type="text" name="custom" placeholder="e.g. RBC Chequing, Car loan"></label>
+    <label class="field">Type<select name="type">${Object.entries(ACCT_TYPES).map(([k, l]) => `<option value="${k}">${l}</option>`).join("")}</select></label>
+    <div class="dlg-foot"><button class="btn" value="cancel" formnovalidate>Cancel</button><button class="btn primary" value="save">Add</button></div></form>`;
+  const form = $("form", dlg);
+  $$("[data-preset]", dlg).forEach(b => b.onclick = () => {
+    const k = b.dataset.preset, p = DOC_PRESETS[k];
+    setAcctMeta(p.name, { type: p.type, preset: k });
+    dlg.close(); render(); toast(`Added ${p.name}`);
+    setTimeout(() => $(`#acct-${E.hash(p.name)}`)?.scrollIntoView({ behavior: "smooth" }), 100);
+  });
+  form.onsubmit = e => {
+    if (e.submitter?.value !== "save") return;
+    const n = form.custom.value.trim();
+    if (!n) { e.preventDefault(); return; }
+    setAcctMeta(n, { type: form.type.value });
+    render(); toast(`Added ${n}`);
   };
   dlg.showModal();
 }

@@ -51,9 +51,11 @@ export function merge(a, b) {
       const seen = new Set((coverage[acct] ||= []).map(r => r.from + "|" + r.to));
       for (const r of list) if (!seen.has(r.from + "|" + r.to)) { coverage[acct].push(r); seen.add(r.from + "|" + r.to); }
     }
+  const docs = { ...(a.docs || {}) };
+  for (const [id, x] of Object.entries(b.docs || {})) if (!docs[id] || (x.updatedAt || 0) > (docs[id].updatedAt || 0)) docs[id] = x;
   return {
     ...a,
-    txs, planned, balances, coverage,
+    txs, planned, balances, coverage, docs,
     accountMeta: newer("accountMeta").accountMeta || {}, accountMetaAt: newer("accountMeta").accountMetaAt || 0,
     rules: newer("rules").rules, rulesAt: newer("rules").rulesAt || 0,
     categories: newer("categories").categories, categoriesAt: newer("categories").categoriesAt || 0,

@@ -337,3 +337,10 @@ pre.ocr { white-space: pre-wrap; font-size: 12px; max-height: 200px; overflow: a
 .exp-amt.pos { color: var(--good); }
 @media (max-width: 760px) { .acct-grid { grid-template-columns: repeat(2, minmax(0, 1fr)); } .acct-bal { font-size: 19px; } }
 .acct-card { min-width: 0; }
+
+.miss-doc { display: inline-flex; align-items: center; gap: 0; }
+.icon-btn.small-x { font-size: 13px; min-width: 30px; min-height: 30px; padding: 2px 6px; color: var(--good); }
+.doc-list { display: grid; gap: 2px; margin-top: 6px; }
+.doc { display: flex; justify-content: space-between; align-items: center; gap: 10px; padding: 4px 0; border-top: 1px solid var(--line); }
+.doc .neg { color: var(--bad); }
+.btn.preset { justify-content: flex-start; text-align: left; white-space: normal; padding: 10px 14px; }

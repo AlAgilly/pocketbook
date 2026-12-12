@@ -489,13 +489,23 @@ export function convert(files, rules, existing, opts = {}) {
   const history = learnHistory(live);
   const info = [], txs = [];
   const mmTxs = [];
-  const balances = [], coverage = [];
+  const balances = [], coverage = [], docs = [];
 
   for (const f of files) {
     let kind, rows, account = f.account || "", note = "";
     if (f.kind === "pdf") {
       const p = parsePCF(f.items || []);
-      if (!p) { info.push({ name: f.name, error: "Not a recognised statement PDF (PC Financial Mastercard statements are supported; for other banks download CSV instead)." }); continue; }
+      if (!p) {
+        // not a card statement: maybe a tax, school or student-loan document
+        // no readable text (scanned / password-protected): the file name may still say what it is
+        const doc = recognizeDoc((f.items || []).length ? pdfLines(f.items) : "", f.name) || (!(f.items || []).length ? recognizeDoc(f.name.replace(/\.pdf$/i, ""), f.name) : null);
+        if (doc) {
+          docs.push({ ...doc, file: f.name });
+          if (doc.amount != null && doc.asOf) balances.push({ account: doc.account, amount: doc.amount, asOf: doc.asOf, source: f.name });
+          info.push({ name: f.name, done: `Filed under ${doc.account}: ${doc.label}${doc.amount != null ? ` (balance ${doc.amount < 0 ? "−" : ""}$${Math.abs(doc.amount).toFixed(2)})` : ""}` });
+        } else info.push({ name: f.name, error: (f.items || []).length ? "Not a recognised statement PDF (PC Financial statements, CRA notices and returns, York University and OSAP/NSLSC documents are supported; for other banks download CSV instead)." : "This PDF has no readable text (scanned or password-protected)." });
+        continue;
+      }
       kind = "card"; rows = p.rows; account = account || rules.pcf_account || "PC Financial";
       note = p.info.bal != null ? `Statement balance $${p.info.bal.toFixed(2)}` : "";
       if (p.info.bal != null) balances.push({ account, amount: -p.info.bal, asOf: p.info.end, source: f.name });
@@ -571,7 +581,7 @@ export function convert(files, rules, existing, opts = {}) {
     t.include = t.status === "new";
     delete t.mirror; delete t.reclaim; delete t.ref; delete t.unknownSource;
   }
-  return { info, txs: all, balances, coverage };
+  return { info, txs: all, balances, coverage, docs };
 }
 
 /** Wealthsimple "holdings" export: market value per account (cash + positions). */
@@ -997,6 +1007,113 @@ export function missingMonths(ranges, { today, start, extraMonths = [] } = {}) {
     let n = 0;
     for (let d = 1; d <= dim; d++) if (covered.has(`${key}-${String(d).padStart(2, "0")}`)) n++;
     if (n < dim - 4) out.push(key);
+  }
+  return out;
+}
+
+
+// ------------------------------------------------- tax, school & student-loan documents
+export const DOC_ACCOUNTS = { cra: "CRA (taxes)", york: "York University", osap: "OSAP / NSLSC" };
+const MONTHS_RE = "(Jan|Feb|Mar|Apr|May|Jun|Jul|Aug|Sep|Oct|Nov|Dec)[a-z]*\\.? \\d{1,2},? \\d{4}";
+const amt = s => money(String(s).replace(/[$,\s]/g, ""));
+function dateIn(text, label) {
+  const m = text.match(new RegExp(label + "[:\\s]*(" + MONTHS_RE + "|\\d{4}-\\d{2}-\\d{2})", "i"));
+  return m ? toISO(m[1].replace(",", "").replace(/(\w+)\.? (\d+) (\d{4})/, "$1 $2, $3")) : null;
+}
+const fileDate = name => (String(name).match(/(20\d{2})-(\d{2})-(\d{2})/) || [])[0] || null;
+const fileYear = name => +((String(name).match(/(?<!\d)(20\d{2})(?!\d)/) || [])[1] || 0);
+const fileYM = name => { const m = String(name).match(/(?<!\d)(20\d{2})-(\d{2})(?!\d)/); return m ? [+m[1], +m[2]] : null; };
+
+/** Work out what a PDF is: {account, key, label, period, amount?, asOf?} — amount is the balance (negative = you owe). */
+export function recognizeDoc(text, name = "") {
+  const t = String(text).replace(/\s+/g, " ");
+  if (!t.trim()) return null;
+  const asOfDoc = dateIn(t, "As of") || dateIn(t, "Date issued") || dateIn(t, "Date") || fileDate(name);
+  // --- York tuition slips (they mention the tax return too, so check them first)
+  if (/York University/i.test(t) && /T2202|Tuition and Enrolment Certificate/i.test(t)) {
+    let y = +((t.match(/Year\s*\/?\s*(?:Année)?\s*(20\d{2})/i) || [])[1] || fileYear(name));
+    if (!y) { const m = t.match(/T2202A?\s*\(\s*(\d)\s*(\d)\s*\)/); if (m) y = 2000 + +(m[1] + m[2]); }
+    return { account: DOC_ACCOUNTS.york, key: `t2202-${y}`, label: `T2202 tuition slip ${y}`, period: String(y), amount: null, asOf: null };
+  }
+  // --- CRA
+  if (/Income Tax and Benefit Return/i.test(t) && !/Balance from this assessment|T451|Account summary/i.test(t)) {
+    const y = +((t.match(/T1\s*(20\d{2})/) || t.match(/(20\d{2})\s*Income Tax and Benefit Return/i) || [])[1] || fileYear(name));
+    if (y) return { account: DOC_ACCOUNTS.cra, key: `return-${y}`, label: `Tax return ${y}`, period: String(y), amount: null, asOf: null };
+  }
+  if (/Notice of (re)?assessment/i.test(t) && /Tax year|Balance from this assessment|T451|Account summary|Amount due/i.test(t)) {
+    const y = +((t.match(/Tax year\s*(20\d{2})/i) || [])[1] || fileYear(name) - 1);
+    const re = /Notice of reassessment/i.test(t);
+    const due = t.match(/Amount due:?\s*\$\s?([\d,]+\.\d\d)/i) || t.match(/Balance due\s*\$?\s?([\d,]+\.\d\d)/i);
+    const ref = t.match(/(?:Your refund|Refund amount|refund of)[:\s]*\$\s?([\d,]+\.\d\d)/i);
+    let asOf = fileDate(name) || asOfDoc;
+    if (!asOf) { const pay = dateIn(t, "Pay by"); if (pay) { const x = new Date(pay + "T12:00"); x.setDate(x.getDate() - 27); asOf = x.toISOString().slice(0, 10); } }
+    return { account: DOC_ACCOUNTS.cra, key: `noa-${y}`, label: `Notice of ${re ? "reassessment" : "assessment"} ${y}`, period: String(y), asOf,
+             amount: due ? -amt(due[1]) : ref ? amt(ref[1]) : null };
+  }
+  if (/Income Tax and Benefit Return/i.test(t)) {
+    const y = +((t.match(/T1\s*(20\d{2})/) || t.match(/(20\d{2})\s*Income Tax and Benefit Return/i) || [])[1] || fileYear(name));
+    if (y) return { account: DOC_ACCOUNTS.cra, key: `return-${y}`, label: `Tax return ${y}`, period: String(y), amount: null, asOf: null };
+  }
+  if (/\bT4\b/.test(t) && /Statement of remuneration paid|Employment income|T4 slip/i.test(t)) {
+    const y = +((t.match(/(20\d{2})\s*T4 slip/i) || t.match(/T4\s*\(?(20\d{2})/) || [])[1] || fileYear(name));
+    const from = (t.match(/T4 slip \(\w+\) from ([A-Z0-9 .,&'-]{3,40}?)\s+Box/) || [])[1] || "";
+    return { account: DOC_ACCOUNTS.cra, key: `t4-${y}-${hash(from || name)}`, label: `T4 ${y}${from ? " · " + from.trim() : ""}`, period: String(y), amount: null, asOf: null };
+  }
+  if (/Statement of account/i.test(t) && /Income tax|Canada Revenue|Balance forward/i.test(t)) {
+    const d = asOfDoc || fileDate(name);
+    return { account: DOC_ACCOUNTS.cra, key: `soa-${d}`, label: `Statement of account ${d || ""}`.trim(), period: d ? d.slice(0, 4) : "", amount: null, asOf: d };
+  }
+  // --- York University
+  if (/York University/i.test(t) && /statement|account summary|balance|fees/i.test(t)) {
+    const d = asOfDoc || fileDate(name);
+    const bal = t.match(/(?:Balance(?: owing| due)?|Amount due|Total due)[:\s]*\$?\s?(-?[\d,]+\.\d\d)/i);
+    return { account: DOC_ACCOUNTS.york, key: d ? termKey(d) : `stmt-${hash(name)}`, label: d ? `Account statement · ${termLabel(termKey(d))}` : "Account statement", period: d || "",
+             amount: bal ? -amt(bal[1]) : null, asOf: d };
+  }
+  // --- student loans
+  if (/National Student Loans? Service Cent|NSLSC|Canada Student Loan|Canada-Ontario Integrated Student Loan/i.test(t)) {
+    const d = asOfDoc || fileDate(name);
+    const bal = t.match(/(?:total|outstanding|current|loan)\s+balance[^$\d]{0,30}\$?\s?([\d,]+\.\d\d)/i);
+    const y = d ? +d.slice(0, 4) : fileYear(name);
+    return { account: DOC_ACCOUNTS.osap, key: `nslsc-${y}`, label: `NSLSC loan statement ${y}`, period: String(y), amount: bal ? -amt(bal[1]) : null, asOf: d };
+  }
+  if (/\bOSAP\b|Ontario Student Assistance/i.test(t)) {
+    const ay = t.match(/(?<!\d)(20\d{2})\s*[-–\/]\s*(20)?(\d{2})(?!\d)/);
+    const d = asOfDoc || fileDate(name), ym = fileYM(name);
+    const y = ay && +ay[1] + 1 === 2000 + +ay[3] % 100 ? +ay[1] : d ? (+d.slice(5, 7) >= 8 ? +d.slice(0, 4) : +d.slice(0, 4) - 1) : ym ? (ym[1] >= 8 ? ym[0] : ym[0] - 1) : 0;
+    const what = (String(name).replace(/\.pdf$/i, "").replace(/\s*\(.*?\)\s*/g, " ").replace(/\bOSAP\b/i, "").trim()) || "document";
+    if (!y) return { account: DOC_ACCOUNTS.osap, key: `osap-doc-${hash(name)}`, label: `OSAP ${what}`, period: "", amount: null, asOf: null };
+    return { account: DOC_ACCOUNTS.osap, key: `osap-${y}-${hash(name)}`, label: `OSAP ${y}-${String(y + 1).slice(2)} · ${what}`, period: String(y), amount: null, asOf: null };
+  }
+  return null;
+}
+export function termKey(d) {
+  const y = +d.slice(0, 4), m = +d.slice(5, 7);
+  return `term-${y}-${m >= 9 ? "fall" : m >= 5 ? "summer" : "winter"}`;
+}
+export function termLabel(k) { const [, y, s] = k.split("-"); return `${s[0].toUpperCase() + s.slice(1)} ${y}`; }
+
+/** The documents each kind of account should have, newest first. */
+export function expectedDocs(kind, since, today) {
+  const ty = +today.slice(0, 4), tm = +today.slice(5, 7);
+  const out = [];
+  if (kind === "cra") {
+    const last = tm >= 5 ? ty - 1 : ty - 2;            // returns are due April 30
+    for (let y = last; y >= since; y--) {
+      out.push({ key: `return-${y}`, label: `Tax return ${y}` });
+      out.push({ key: `noa-${y}`, label: `Notice of assessment ${y}` });
+    }
+  } else if (kind === "york") {
+    const lastSlip = tm >= 3 ? ty - 1 : ty - 2;         // T2202 slips post at the end of February
+    for (let y = lastSlip; y >= since; y--) out.push({ key: `t2202-${y}`, label: `T2202 tuition slip ${y}` });
+    const terms = [];
+    // term statements: only the last two years are worth chasing
+    for (let y = Math.max(since, ty - 1); y <= ty; y++) for (const [s, m] of [["winter", 1], ["summer", 5], ["fall", 9]]) if (y < ty || m <= tm) terms.push(`term-${y}-${s}`);
+    for (const k of terms.reverse()) out.push({ key: k, label: `Account statement · ${termLabel(k)}` });
+  } else if (kind === "osap") {
+    const ay = tm >= 8 ? ty : ty - 1;
+    for (let y = ay; y >= since; y--) out.push({ key: `osap-${y}`, label: `OSAP ${y}-${String(y + 1).slice(2)} funding summary` });
+    for (let y = ty - 1; y >= since; y--) out.push({ key: `nslsc-${y}`, label: `NSLSC loan statement ${y}` });
   }
   return out;
 }
