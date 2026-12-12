@@ -482,7 +482,7 @@ function setBalance(a) {
 
 function openAccount(a) {
   const isNew = !a;
-  a = a || { id: uid(), name: "", type: "bank", inst: "td", cadence: "monthly", start: "", url: "", balance: null, have: {} };
+  a = a || { id: uid(), name: "", type: "bank", inst: "td", cadence: "monthly", start: "2026-01", url: "", balance: null, have: {} };
   const form = dialog(`<form class="dlg" method="dialog">
     <div class="dlg-head"><h2>${isNew ? "Add account" : "Edit account"}</h2><button class="icon-btn" value="cancel" formnovalidate aria-label="Close">✕</button></div>
     <label class="field">Name<input type="text" name="name" value="${esc(a.name)}" required placeholder="e.g. TD Chequing"></label>
