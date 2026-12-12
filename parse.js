@@ -216,6 +216,8 @@ export function payee(desc) {
     .replace(/\s+G\.CO\/HELPPAY.*$/, "").replace(/\*{2,}\w*/g, "").replace(/\s+[A-Z]?\d{3,}.*$/, "").replace(/\s+_[A-Z]$/, "").trim() || u;
 }
 /** the company behind a payee, so "GOOGLE *GOOGLE ONE" and "GOOGLE*GOOGLE ONE INTERNET" group together */
+/** the company a bank line belongs to, e.g. "GOOGLE *Google One g.co/helppay" → "GOOGLE" */
+export const matchRoot = desc => rootOf(payee(desc));
 const rootOf = name => /^(Transfer|Payment|PC Financial|Wealthsimple)/.test(name) ? name : (name.match(/[A-Z][A-Z&']{2,}/) || [name])[0];
 const FREQ = [
   { key: "weekly", label: "Weekly", lo: 5, hi: 9, days: 7 },
@@ -264,7 +266,8 @@ export function recurring(txns, { asOf } = {}) {
       const name = Object.entries(names).sort((a, b) => b[1] - a[1])[0][0];
       const amount = variable ? r.last.amount : Math.round(median(l.slice(-3).map(t => t.amount)) * 100) / 100;
       const next = r.f.days ? addDays(r.last.date, r.f.days) : addMonths(r.last.date, r.f.months);
-      out.push({ name, freq: r.f.key, label: r.f.label, amount, last: r.last.date, next, count: l.length, variable });
+      out.push({ name, freq: r.f.key, label: r.f.label, amount, last: r.last.date, next, count: l.length, variable, match: rootOf(name),
+                 history: l.map(t => ({ date: t.date, desc: t.desc, amount: t.amount })).reverse() });
     }
   }
   return out.sort((a, b) => a.next.localeCompare(b.next));

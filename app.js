@@ -347,8 +347,8 @@ function accountPage(el) {
   </div>`;
   $("#dEdit").onclick = () => openAccount(a);
   $("#addRule").onclick = () => openRule(a.id, null);
-  $$("[data-rule]", el).forEach(b => b.onclick = () => { const [owner, id] = b.dataset.rule.split("|"); openRule(owner, S.accounts[owner].rules[id]); });
-  $$("[data-found]", el).forEach(b => b.onclick = () => openFound(a, found.find(r => r.key === b.dataset.found)));
+  $$("[data-rule]", el).forEach(b => b.onclick = () => { ui.histAll = false; const [owner, id] = b.dataset.rule.split("|"); openRule(owner, S.accounts[owner].rules[id]); });
+  $$("[data-found]", el).forEach(b => b.onclick = () => { ui.histAll = false; openFound(a, found.find(r => r.key === b.dataset.found)); });
   if ($("#showHidden")) $("#showHidden").onclick = () => { touch(a, { hiddenRec: [] }); refresh(); toast("Hidden payments are back"); };
   $("#dBal").onclick = () => setBalance(a);
   const box = $(".stmt-box", el); box.ontoggle = () => { ui.stmtsOpen = box.open; };
@@ -444,6 +444,7 @@ function openRule(ownerId, r, preset) {
       <label class="field"><span id="rDateLab">Next date</span><input type="date" name="start" value="${esc(r.start ? nextDue(r) : today())}" required></label>
     </div>
     <div class="preview small" id="rPrev"></div>
+    ${isNew && !preset?.match ? "" : `<details class="det-sec" ${ui.histAll ? "open" : ""}><summary class="small"><b>Past payments</b></summary>${historyHTML(ruleHistory({ ...r, owner: ownerId }))}</details>`}
     <div class="dlg-foot">${isNew ? "" : `<button type="button" class="btn danger left" id="rDel">Remove</button>`}
       <button class="btn" value="cancel" formnovalidate>Cancel</button><button class="btn primary" value="save">${isNew ? "Add" : "Save"}</button></div></form>`);
   let dir = r.dir, type = r.amountType;
@@ -462,6 +463,7 @@ function openRule(ownerId, r, preset) {
     $("#rPrev").innerHTML = v == null ? `<span class="muted">Set a balance on ${esc(S.accounts[x.of]?.name || "that account")} to see the amount.</span>`
       : `Comes to <b class="num">${signedAmt(v)}</b>${type !== "fixed" ? ` with today's balance — it's recalculated whenever the balance changes` : ""}.`;
   };
+  bindHistAll(() => openRule(ownerId, isNew ? null : S.accounts[ownerId].rules[r.id], preset));
   $$("#rDir button").forEach(b => b.onclick = () => { dir = b.dataset.v; update(); });
   $$("#rType button").forEach(b => b.onclick = () => { type = b.dataset.v; update(); });
   form.oninput = update; form.onchange = update; update();
@@ -482,20 +484,49 @@ function openRule(ownerId, r, preset) {
   };
 }
 
+/** past payments as a summary + list (newest first) */
+function historyHTML(list) {
+  if (!list.length) return `<p class="muted small" style="margin:0">No past payments matched in this account's statements yet.</p>`;
+  const total = list.reduce((x, t) => x + t.amount, 0);
+  const amts = list.map(t => Math.abs(t.amount));
+  const lo = Math.min(...amts), hi = Math.max(...amts);
+  const shown = ui.histAll ? list : list.slice(0, 12);
+  return `<div class="hist-sum small">
+      <div><span class="muted">Payments</span><b>${list.length}</b></div>
+      <div><span class="muted">Total</span><b class="num">${signedAmt(total)}</b></div>
+      <div><span class="muted">Average</span><b class="num">${signedAmt(total / list.length)}</b></div>
+      <div><span class="muted">Range</span><b class="num">${lo === hi ? amt(lo) : `${amt(lo)} – ${amt(hi)}`}</b></div>
+    </div>
+    <div class="hist-list">${shown.map(t => `<div class="tx"><span class="tx-date num">${dateText(t.date)}</span>
+      <span class="tx-main"><span class="tx-raw" style="font-size:13px">${esc(t.desc)}</span></span><span class="tx-amt num ${t.amount > 0 ? "pos" : ""}">${signedAmt(t.amount)}</span></div>`).join("")}</div>
+    ${list.length > shown.length ? `<button type="button" class="btn small ghost" id="histAll">Show all ${list.length}</button>` : ""}`;
+}
+function bindHistAll(redraw) { const b = $("#histAll"); if (b) b.onclick = () => { ui.histAll = true; redraw(); }; }
+/** past lines in an account that belong to a recurring item you set up */
+function ruleHistory(r) {
+  const acc = S.accounts[r.owner];
+  const key = r.match || P.matchRoot((r.name || "").toUpperCase());
+  if (!acc || !key) return [];
+  const sign = r.dir === "in" ? 1 : -1;
+  return (acc.txns || []).filter(t => Math.sign(t.amount) === sign && P.matchRoot(t.desc) === key);
+}
+
 /** a payment the app found by itself: turn it into your own (editable) one, or hide it */
 function openFound(a, f) {
   const form = dialog(`<form class="dlg" method="dialog">
     <div class="dlg-head"><h2>${esc(payeeLabel(f.name, true))}</h2><button class="icon-btn" value="cancel" formnovalidate aria-label="Close">✕</button></div>
-    <p class="small muted" style="margin:0">Found from ${f.count} past payments · ${f.label} · last on ${dateText(f.last)} (${signedAmt(f.amount)}).</p>
+    <p class="small muted" style="margin:0">${f.label} · next ${dateText(f.next)}${f.variable ? " · amount varies" : ""}</p>
+    <div class="det-sec"><b class="small">Past payments</b>${historyHTML(f.history || [])}</div>
     <div class="stack-btns">
       <button type="button" class="btn" id="fEdit">Edit it — change the amount, make it a percentage, set the date</button>
       <button type="button" class="btn danger" id="fHide">Not recurring — hide it</button>
     </div>
     <div class="dlg-foot"><button class="btn" value="cancel" formnovalidate>Close</button></div></form>`);
+  bindHistAll(() => openFound(a, f));
   $("#fHide").onclick = () => { touch(a, { hiddenRec: [...new Set([...(a.hiddenRec || []), f.key])] }); $("#dlg").close(); refresh(); toast("Hidden — tap “Show hidden” to bring it back"); };
   $("#fEdit").onclick = () => openRule(a.id, null, {
     name: payeeLabel(f.name, true), dir: f.amount > 0 ? "in" : "out", amountType: "fixed", amount: Math.abs(f.amount),
-    freq: f.freq, start: f.next < today() ? nextDue({ start: f.next, freq: f.freq }) : f.next, _hideKey: f.key });
+    freq: f.freq, start: f.next < today() ? nextDue({ start: f.next, freq: f.freq }) : f.next, match: f.match, _hideKey: f.key });
 }
 
 // ------------------------------------------------------------------ quick actions
