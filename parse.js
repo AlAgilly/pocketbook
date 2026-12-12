@@ -204,13 +204,15 @@ export function combine(parsed, { from = "0000-00-00" } = {}) {
 
 // ------------------------------------------------------------------ recurring payments
 /** a readable payee name: store numbers and phone numbers dropped, bank transfer codes spelled out */
-export function payee(desc) {
+export function payee(desc, amount) {
   const u = String(desc).toUpperCase().replace(/\s+/g, " ").trim();
+  const dir = amount > 0 ? "from" : amount < 0 ? "to" : "with";
   let m;
+  if ((m = u.match(/^PYMT MONEY ACCOUNT\s*(\d{4})/))) return `Transfer ${amount < 0 ? "to" : "from"} PC Money Account …${m[1]}`;
   if ((m = u.match(/^(?:PTS|SSV) (TO|FRM):\s*\d*?(\d{4})$/))) return `Transfer ${m[1] === "TO" ? "to" : "from"} …${m[2]}`;
   if ((m = u.match(/TFR-(TO|FR) (C\/C|\d+)/))) return m[2] === "C/C" ? "Payment to TD credit card" : `Transfer ${m[1] === "TO" ? "to" : "from"} …${m[2].slice(-4)}`;
   if (/PCF PAD/.test(u)) return "PC Financial payment";
-  if (/^WS INVESTMENTS/.test(u)) return "Wealthsimple";
+  if (/^WS INVESTMENTS/.test(u)) return `Transfer ${dir} Wealthsimple`;
   if (/^PAYMENT - THANK YOU|^PAYMENT$/.test(u)) return "Payment received";
   return u.replace(/^(SQ|TST|SP|PP|IZ|DD)\s?\*\s?/, "").replace(/\s*#\s*\d+.*$/, "").replace(/\s+\d{3}-\d{3}-\d{4}.*$/, "")
     .replace(/\s+G\.CO\/HELPPAY.*$/, "").replace(/\*{2,}\w*/g, "").replace(/\s+[A-Z]?\d{3,}.*$/, "").replace(/\s+_[A-Z]$/, "").trim() || u;
@@ -247,7 +249,7 @@ export function recurring(txns, { asOf } = {}) {
   const groups = {};
   for (const t of txns) {
     if (!t.amount) continue;
-    const name = payee(t.desc);
+    const name = payee(t.desc, t.amount);
     if (/^(E-TRANSFER|SEND E-TFR|INTERAC|ATM)/.test(name)) continue;          // one-off person-to-person
     (groups[(t.amount < 0 ? "-" : "+") + rootOf(name)] ||= []).push({ ...t, name });
   }

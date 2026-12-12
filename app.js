@@ -227,12 +227,12 @@ function rowHTML(a) {
   const limit = a.type === "credit" && a.limit ? a.limit : 0;
   const left = limit ? Math.max(0, limit - owed) : 0;
   const pct = limit ? Math.round((left / limit) * 100) : 0;            // share of the limit still free to spend
-  const sub = a.note || [inst.name, a.balance == null ? "balance not set" : `as of ${dateText(a.asOf)}`].join(" · ");
+  const sub = [digits(a), a.note || [inst.name, a.balance == null ? "balance not set" : `as of ${dateText(a.asOf)}`].join(" · ")].filter(Boolean).join(" · ");
   return `<button class="row" data-acct="${a.id}">
     <span class="row-ico">${icon(a.type)}</span>
     <span class="row-main">
-      <span class="row-name">${esc(a.name)}${missing ? `<span class="dot" title="${missing} statement${missing > 1 ? "s" : ""} missing"></span>` : ""}</span>
-      <span class="row-sub">${limit ? `<b class="left-amt">${amt(left)}</b> left to spend of ${amt(limit)}` : esc(sub)}</span>
+      <span class="row-name">${esc(displayName(a))}${missing ? `<span class="dot" title="${missing} statement${missing > 1 ? "s" : ""} missing"></span>` : ""}</span>
+      <span class="row-sub">${limit ? `${a.last4 ? `•••• ${a.last4} · ` : ""}<b class="left-amt">${amt(left)}</b> left to spend of ${amt(limit)}` : esc(sub)}</span>
       ${limit ? `<span class="bar ${pct < 10 ? "low" : pct < 25 ? "mid" : ""}"><span style="width:${pct}%"></span></span>` : ""}
     </span>
     <span class="row-r"><span class="row-amt num ${a.balance < 0 ? "neg" : ""}">${a.balance == null ? `<span class="muted">—</span>` : a.type === "credit" ? amt(owed) : amt(a.balance)}</span>
@@ -247,9 +247,23 @@ const KEEP_UPPER = /^(TD|PC|CRA|ATM|USD|CAD|HST|GST|ON|BC|QC|NYT|KFC|A&W|YRT|TTC
 /** "SECURITY NATIONAL INSU" → "Security National Insu"; short codes like TD stay as they are */
 const nice = s => /[a-z]/.test(s) ? s : s.toLowerCase().replace(/(^|[\s*\/(-])([a-z0-9&'.]+)/g, (m, sep, w) => sep + (KEEP_UPPER.test(w.toUpperCase()) ? w.toUpperCase() : w[0].toUpperCase() + w.slice(1)));
 /** payee name with "…0973" turned into the matching account's name */
-function payeeLabel(desc, ready) {
-  const p = ready ? desc : P.payee(desc);
-  return nice(p).replace(/…(\d{4})/, (m, d) => accounts().find(a => a.name.includes(d))?.name || m);
+function payeeLabel(desc, ready, amount) {
+  const p = ready ? desc : P.payee(desc, amount);
+  return nice(p).replace(/(PC Money Account )?…(\d{4})/, (m, pre, d) => { const a = accounts().find(a => a.last4 === d || a.name.includes(d)); return a ? displayName(a) : m; });
+}
+/** account name without a "(0973)" that just repeats its last 4 digits */
+const displayName = a => a.last4 ? a.name.replace(new RegExp("\\s*\\(" + a.last4 + "\\)"), "") : a.name;
+const digits = a => a.last4 ? `•••• ${a.last4}` : "";
+/** for a generic payment line, the other account the money came from or went to (same amount, opposite way, within 4 days) */
+const GENERIC = /^(PRE-AUTHORIZED PAYMENT|PAYMENT - THANK YOU|PAYMENT|PAYMENT RECEIVED|PC FINANCIAL PAYMENT|PAYMENT TO TD CREDIT CARD|TRANSFER (TO|FROM) WEALTHSIMPLE|WS INVESTMENTS|DEPOSIT|EFT)/i;
+function counterpart(a, t) {
+  if (!GENERIC.test(P.payee(t.desc, t.amount)) && !GENERIC.test(t.desc)) return null;
+  for (const o of accounts()) {
+    if (o.id === a.id) continue;
+    const hit = (o.txns || []).find(x => Math.abs(x.amount + t.amount) < 0.005 && Math.abs((Date.parse(x.date) - Date.parse(t.date)) / 864e5) <= 4);
+    if (hit) return o;
+  }
+  return null;
 }
 const signedAmt = v => (v > 0 ? "+" : v < 0 ? "−" : "") + (hidden() ? "••••" : fmt.format(Math.abs(v)));
 
@@ -269,7 +283,7 @@ function accountPage(el) {
   ].sort((x, y) => x.next.localeCompare(y.next));
   const hiddenCount = found.filter(r => hiddenRec.has(r.key)).length;
   const q = (ui.q || "").trim().toLowerCase();
-  const shown = q ? txns.filter(t => (t.desc + " " + payeeLabel(t.desc) + " " + Math.abs(t.amount).toFixed(2)).toLowerCase().includes(q)) : txns;
+  const shown = q ? txns.filter(t => (t.desc + " " + payeeLabel(t.desc, false, t.amount) + " " + Math.abs(t.amount).toFixed(2)).toLowerCase().includes(q)) : txns;
   const lim = ui.limit || 50;
   const byMonth = {};
   for (const t of shown.slice(0, lim)) (byMonth[t.date.slice(0, 7)] ||= []).push(t);
@@ -278,7 +292,7 @@ function accountPage(el) {
   el.innerHTML = `<div class="ap">
     <div class="ap-head">
       <a class="icon-btn back" href="#accounts" aria-label="Back to accounts"><svg class="ico" viewBox="0 0 24 24"><path d="M15 6l-6 6 6 6"/></svg></a>
-      <div class="det-title"><span class="row-ico">${icon(a.type)}</span><div><h1>${esc(a.name)}</h1><div class="muted small">${TYPES[a.type]?.label || "Account"} · ${esc(inst.name)}</div></div></div>
+      <div class="det-title"><span class="row-ico">${icon(a.type)}</span><div><h1>${esc(displayName(a))}</h1><div class="muted small">${TYPES[a.type]?.label || "Account"} · ${esc(inst.name)}${a.last4 ? ` · •••• ${a.last4}` : ""}</div></div></div>
       <button class="btn small ghost" id="dEdit">Edit</button>
     </div>
     <button class="det-bal" id="dBal">
@@ -318,7 +332,7 @@ function accountPage(el) {
       ${txns.length ? `<div class="tx-search"><input type="search" id="txq" placeholder="Search payee or amount" value="${esc(ui.q || "")}" aria-label="Search transactions"></div>` : ""}
       <div class="tx-list">${Object.entries(byMonth).map(([m, list]) => { const [i, o] = monthTotals(m); return `
         <div class="tx-month"><span>${monthText(m, true)}</span><span class="muted small num">${i ? `in ${amt(i)}` : ""}${i && o ? " · " : ""}${o ? `out ${amt(o)}` : ""}</span></div>
-        ${list.map(t => { const name = payeeLabel(t.desc); return `<div class="tx">
+        ${list.map(t => { const other = counterpart(a, t); const name = other ? `Transfer ${t.amount > 0 ? "from" : "to"} ${displayName(other)}` : payeeLabel(t.desc, false, t.amount); return `<div class="tx">
           <span class="tx-date num">${new Date(t.date + "T12:00").toLocaleDateString("en-CA", { month: "short", day: "numeric" })}</span>
           <span class="tx-main"><span class="tx-name">${esc(name)}</span>${name.toUpperCase() !== t.desc.toUpperCase() ? `<span class="tx-raw">${esc(t.desc)}</span>` : ""}</span>
           <span class="tx-amt num ${t.amount > 0 ? "pos" : ""}">${signedAmt(t.amount)}</span></div>`; }).join("")}`; }).join("")
@@ -808,7 +822,10 @@ function openAccount(a) {
   const form = dialog(`<form class="dlg" method="dialog">
     <div class="dlg-head"><h2>${isNew ? "Add account" : "Edit account"}</h2><button class="icon-btn" value="cancel" formnovalidate aria-label="Close">✕</button></div>
     <label class="field">Name<input type="text" name="name" value="${esc(a.name)}" required placeholder="e.g. TD Chequing"></label>
-    <label class="field">Description (optional)<input type="text" name="note" value="${esc(a.note || "")}" placeholder="e.g. Daily spending"></label>
+    <div class="two">
+      <label class="field">Description (optional)<input type="text" name="note" value="${esc(a.note || "")}" placeholder="e.g. Daily spending"></label>
+      <label class="field">Last 4 digits of the account number<input type="text" name="last4" value="${esc(a.last4 || "")}" maxlength="4" inputmode="numeric" pattern="\\d{4}" placeholder="e.g. 0973"></label>
+    </div>
     <div class="two">
       <label class="field">Type<select name="type">${Object.entries(TYPES).map(([k, t]) => `<option value="${k}" ${k === a.type ? "selected" : ""}>${t.label}</option>`).join("")}</select></label>
       <label class="field">Bank / provider<select name="inst">${Object.entries(INST).map(([k, i]) => `<option value="${k}" ${k === a.inst ? "selected" : ""}>${i.name}</option>`).join("")}</select></label>
@@ -833,7 +850,7 @@ function openAccount(a) {
     const n = bal ? Math.abs(parseFloat(bal)) : null;
     const newBal = n == null || isNaN(n) ? null : owed ? -n : n;
     const changed = newBal !== a.balance;
-    touch(a, { name: form.name.value.trim(), note: form.note.value.trim(), type: form.type.value, inst: form.inst.value, cadence: form.cadence.value, start: form.start.value.trim(), url: form.url.value.trim(),
+    touch(a, { name: form.name.value.trim(), note: form.note.value.trim(), last4: form.last4.value.trim(), type: form.type.value, inst: form.inst.value, cadence: form.cadence.value, start: form.start.value.trim(), url: form.url.value.trim(),
       limit: form.limit && form.limit.value ? Math.abs(parseFloat(form.limit.value)) || null : (a.limit || null) });
     if (changed && newBal != null) setBal(S.accounts[a.id], newBal);
     else if (changed) touch(S.accounts[a.id], { balance: null, asOf: null });
