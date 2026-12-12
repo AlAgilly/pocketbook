@@ -80,6 +80,23 @@ export function parseWS(text) {
   return { kind: "ws", from: dates[0], to: dates[dates.length - 1], rows, balance: null };
 }
 
+/** Wealthsimple chequing export (newer format, with payee names) */
+export function parseWSChequing(text) {
+  const recs = readCSV(text);
+  const h = (recs[0] || []).map(x => x.trim());
+  if (h[0] !== "transaction_date" || !h.includes("payee")) return null;
+  const ix = n => h.indexOf(n);
+  const rows = recs.slice(1).map(v => {
+    const type = (v[ix("transaction_type")] || "").trim(), sub = (v[ix("transaction_sub_type")] || "").trim(), payee = (v[ix("payee")] || "").trim();
+    const desc = payee ? `${payee}${type && !/^(Spend|Purchase)$/i.test(type) ? ` · ${type}` : ""}` : [type, sub].filter(Boolean).join(" ");
+    return { date: v[ix("transaction_date")], desc: desc || "Wealthsimple", amount: money(v[ix("amount")]),
+             wsAccount: (v[ix("account_number")] || "").trim(), wsName: (v[ix("account_name")] || "").trim(), status: (v[ix("status")] || "").trim() };
+  }).filter(r => /^\d{4}-\d{2}-\d{2}$/.test(r.date) && r.amount && !/declined|cancel|fail|reject/i.test(r.status));
+  if (!rows.length) return null;
+  const dates = rows.map(r => r.date).sort();
+  return { kind: "ws", from: dates[0], to: dates[dates.length - 1], rows: rows.map(({ status, ...r }) => r), balance: null };
+}
+
 // ------------------------------------------------------------------ TD Visa PDF statements
 export function parseTDVisa(items) {
   const text = pdfLines(items);
@@ -157,7 +174,7 @@ export function parsePCF(items) {
 /** Read any supported statement. file: {name, text?} for CSV, {name, items} for PDF (pdf.js items with page/x/y/s). */
 export function parseStatement(file) {
   if (file.items) return parseTDVisa(file.items) || parsePCF(file.items);
-  if (file.text) return parseWS(file.text) || parseTDcsv(file.text);
+  if (file.text) return parseWSChequing(file.text) || parseWS(file.text) || parseTDcsv(file.text);
   return null;
 }
 

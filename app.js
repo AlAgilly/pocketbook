@@ -260,7 +260,13 @@ function accountPage(el) {
   const url = a.url || inst.url;
   const txns = a.txns || [];
   const lastTx = txns.reduce((m, t) => (t.date > m ? t.date : m), "");
-  const rec = txns.length ? P.recurring(txns, { asOf: lastTx }) : [];
+  const hiddenRec = new Set(a.hiddenRec || []);
+  const found = (txns.length ? P.recurring(txns, { asOf: lastTx }) : []).map(r => ({ ...r, key: recKey(r) }));
+  const rec = [
+    ...found.filter(r => !hiddenRec.has(r.key)).map(r => ({ ...r, kind: "found" })),
+    ...myRules(a.id).map(r => ({ ...r, kind: "mine" })),
+  ].sort((x, y) => x.next.localeCompare(y.next));
+  const hiddenCount = found.filter(r => hiddenRec.has(r.key)).length;
   const q = (ui.q || "").trim().toLowerCase();
   const shown = q ? txns.filter(t => (t.desc + " " + payeeLabel(t.desc) + " " + Math.abs(t.amount).toFixed(2)).toLowerCase().includes(q)) : txns;
   const lim = ui.limit || 50;
@@ -281,16 +287,26 @@ function accountPage(el) {
     </button>
 
     <section class="group">
-      <div class="group-head static"><span>Recurring</span><span class="muted small">${rec.length ? `${rec.length} found` : ""}</span></div>
+      <div class="group-head static"><span>Recurring</span><button class="btn small ghost" id="addRule">＋ Add</button></div>
       <div class="rows">${rec.length ? rec.map(r => {
+        if (r.kind === "mine") {
+          const v = ruleAmount(r, a.id);
+          return `<button class="row rec mine" data-rule="${r.owner}|${r.id}">
+            <span class="row-ico ${v > 0 ? "in" : ""}"><svg class="ico" viewBox="0 0 24 24"><path d="M17 2l4 4-4 4"/><path d="M3 11V9a3 3 0 013-3h15M7 22l-4-4 4-4"/><path d="M21 13v2a3 3 0 01-3 3H3"/></svg></span>
+            <span class="row-main"><span class="row-name">${esc(r.name)}</span>
+              <span class="row-sub">${FREQ_LABEL[r.freq]} · ${esc(ruleText(r, a.id))} · next ${dateText(r.next)}</span></span>
+            <span class="row-r"><span class="row-amt num ${v > 0 ? "pos" : ""}">${v == null ? "—" : (r.amountType !== "fixed" ? "≈ " : "") + signedAmt(v)}</span><span class="muted small">added by you</span></span><svg class="chev-r" viewBox="0 0 24 24"><path d="M9 6l6 6-6 6"/></svg>
+          </button>`;
+        }
         const late = r.next < today();
-        return `<div class="row rec">
+        return `<button class="row rec" data-found="${esc(r.key)}">
           <span class="row-ico ${r.amount > 0 ? "in" : ""}"><svg class="ico" viewBox="0 0 24 24"><path d="M17 2l4 4-4 4"/><path d="M3 11V9a3 3 0 013-3h15M7 22l-4-4 4-4"/><path d="M21 13v2a3 3 0 01-3 3H3"/></svg></span>
           <span class="row-main"><span class="row-name">${esc(payeeLabel(r.name, true))}</span>
-            <span class="row-sub">${r.label}${r.variable ? " · amount varies" : ""} · ${late ? `expected ${dateText(r.next)} — not in your statements yet` : `next ${dateText(r.next)}`}</span></span>
-          <span class="row-r"><span class="row-amt num ${r.amount > 0 ? "pos" : ""}">${signedAmt(r.amount)}</span></span><span></span>
-        </div>`; }).join("")
-        : `<p class="muted small" style="padding:4px 10px 10px;margin:0">${txns.length ? "No repeating payments found yet." : "Upload this account's statements to see its transactions and repeating payments."}</p>`}</div>
+            <span class="row-sub">${r.label}${r.variable ? " · amount varies (showing the last one)" : ""} · ${late ? `expected ${dateText(r.next)} — not in your statements yet` : `next ${dateText(r.next)}`}</span></span>
+          <span class="row-r"><span class="row-amt num ${r.amount > 0 ? "pos" : ""}">${signedAmt(r.amount)}</span><span class="muted small">found</span></span><svg class="chev-r" viewBox="0 0 24 24"><path d="M9 6l6 6-6 6"/></svg>
+        </button>`; }).join("")
+        : `<p class="muted small" style="padding:4px 10px 10px;margin:0">${txns.length ? "No repeating payments found yet. Tap ＋ Add to set one up." : "Upload this account's statements to find repeating payments, or tap ＋ Add."}</p>`}
+        ${hiddenCount ? `<button class="btn small ghost" id="showHidden" style="margin:4px 6px">Show ${hiddenCount} hidden</button>` : ""}</div>
     </section>
 
     <section class="group">
@@ -326,6 +342,10 @@ function accountPage(el) {
     </details>
   </div>`;
   $("#dEdit").onclick = () => openAccount(a);
+  $("#addRule").onclick = () => openRule(a.id, null);
+  $$("[data-rule]", el).forEach(b => b.onclick = () => { const [owner, id] = b.dataset.rule.split("|"); openRule(owner, S.accounts[owner].rules[id]); });
+  $$("[data-found]", el).forEach(b => b.onclick = () => openFound(a, found.find(r => r.key === b.dataset.found)));
+  if ($("#showHidden")) $("#showHidden").onclick = () => { touch(a, { hiddenRec: [] }); refresh(); toast("Hidden payments are back"); };
   $("#dBal").onclick = () => setBalance(a);
   const box = $(".stmt-box", el); box.ontoggle = () => { ui.stmtsOpen = box.open; };
   if ($("#txq")) $("#txq").oninput = e => { ui.q = e.target.value; ui.limit = 50; const pos = e.target.selectionStart; accountPage(el); const n = $("#txq"); n.focus(); n.setSelectionRange(pos, pos); };
@@ -342,6 +362,137 @@ function accountPage(el) {
   });
 }
 function refresh() { render(); }
+
+// ------------------------------------------------------------------ recurring items you set up
+const FREQ_LABEL = { weekly: "Weekly", biweekly: "Every 2 weeks", monthly: "Monthly", quarterly: "Every 3 months", yearly: "Yearly", once: "One time" };
+const PER_YEAR = { weekly: 52, biweekly: 26, monthly: 12, quarterly: 4, yearly: 1, once: 1 };
+const recKey = r => [(r.amount < 0 ? "-" : "+"), r.name, r.freq].join("|");
+const stepDate = (d, freq) => {
+  const x = new Date(d + "T12:00");
+  if (freq === "weekly") x.setDate(x.getDate() + 7);
+  else if (freq === "biweekly") x.setDate(x.getDate() + 14);
+  else { const day = x.getDate(), m = { monthly: 1, quarterly: 3, yearly: 12 }[freq] || 1; x.setDate(1); x.setMonth(x.getMonth() + m); x.setDate(Math.min(day, new Date(x.getFullYear(), x.getMonth() + 1, 0).getDate())); }
+  return x.toISOString().slice(0, 10);
+};
+/** the next date on or after today */
+const nextDue = r => { let d = r.start; if (r.freq === "once") return d; for (let i = 0; i < 600 && d < today(); i++) d = stepDate(d, r.freq); return d; };
+
+/** rules that touch this account: its own, plus transfers other accounts send to it */
+function myRules(id) {
+  const out = [];
+  for (const acc of accounts()) for (const r of Object.values(acc.rules || {})) {
+    if (r.deleted) continue;
+    if (acc.id === id || r.toAccount === id) { if (r.freq === "once" && r.start < today()) continue; out.push({ ...r, owner: acc.id, next: nextDue(r) }); }
+  }
+  return out;
+}
+/** what the rule comes to today, signed for the account we're looking at (null if its base balance isn't known) */
+function ruleAmount(r, viewId) {
+  let v;
+  if (r.amountType === "fixed") v = r.amount;
+  else {
+    const base = S.accounts[r.of || r.owner];
+    if (!base || base.balance == null) return null;
+    const bal = Math.abs(base.balance);
+    v = r.amountType === "percent" ? bal * r.pct / 100 : bal * r.pct / 100 / PER_YEAR[r.freq];
+  }
+  if (r.min) v = Math.max(v, r.min);
+  if (r.max) v = Math.min(v, r.max);
+  if (r.amountType !== "fixed" && r.capBalance) { const base = S.accounts[r.of || r.owner]; if (base?.balance != null) v = Math.min(v, Math.abs(base.balance)); }
+  v = Math.round(v * 100) / 100;
+  if (r.dir === "in") return v;
+  if (r.dir === "transfer") return viewId === r.toAccount ? v : -v;
+  return -v;
+}
+function ruleText(r, viewId) {
+  const ofName = id => id === viewId ? "this account" : (S.accounts[id]?.name || "another account");
+  const base = r.amountType === "fixed" ? "fixed amount"
+    : r.amountType === "percent" ? `${r.pct}% of ${ofName(r.of || r.owner)}'s balance`
+    : `${r.pct}% a year on ${ofName(r.of || r.owner)}'s balance`;
+  const lim = [r.min ? `at least ${money(r.min)}` : "", r.max ? `at most ${money(r.max)}` : ""].filter(Boolean).join(", ");
+  const tr = r.dir === "transfer" ? (viewId === r.toAccount ? ` · from ${S.accounts[r.owner]?.name}` : ` · to ${S.accounts[r.toAccount]?.name}`) : "";
+  return base + (lim ? ` (${lim})` : "") + tr;
+}
+
+function openRule(ownerId, r, preset) {
+  const isNew = !r;
+  r = r ? { ...r } : { id: "r" + Date.now().toString(36), name: "", dir: "out", amountType: "fixed", amount: null, pct: null, of: ownerId, min: null, max: null, freq: "monthly", start: today(), toAccount: "", ...(preset || {}) };
+  const list = accounts().filter(x => !x.hidden);
+  const opts = (sel, skip) => list.filter(x => x.id !== skip).map(x => `<option value="${x.id}" ${x.id === sel ? "selected" : ""}>${esc(x.name)}</option>`).join("");
+  const form = dialog(`<form class="dlg" method="dialog">
+    <div class="dlg-head"><h2>${isNew ? "Add recurring payment" : "Recurring payment"}</h2><button class="icon-btn" value="cancel" formnovalidate aria-label="Close">✕</button></div>
+    <label class="field">Name<input type="text" name="name" value="${esc(r.name)}" required placeholder="e.g. Rent, Credit card payment, Interest"></label>
+    <div class="seg" id="rDir">${[["out", "Money out"], ["in", "Money in"], ["transfer", "Transfer"]].map(([k, l]) => `<button type="button" data-v="${k}" class="${r.dir === k ? "on" : ""}">${l}</button>`).join("")}</div>
+    <label class="field" id="rToWrap">To account<select name="toAccount">${opts(r.toAccount || list.find(x => x.id !== ownerId)?.id, ownerId)}</select></label>
+    <div class="seg" id="rType">${[["fixed", "Fixed amount"], ["percent", "% of a balance"], ["rate", "Interest rate"]].map(([k, l]) => `<button type="button" data-v="${k}" class="${r.amountType === k ? "on" : ""}">${l}</button>`).join("")}</div>
+    <label class="field" id="rAmtWrap">Amount<input type="number" step="0.01" min="0" name="amount" value="${r.amount ?? ""}" inputmode="decimal"></label>
+    <div class="two" id="rPctWrap">
+      <label class="field"><span id="rPctLab">Percent</span><input type="number" step="0.001" min="0" name="pct" value="${r.pct ?? ""}" inputmode="decimal"></label>
+      <label class="field">Of the balance of<select name="of">${opts(r.of || ownerId)}</select></label>
+    </div>
+    <div class="two" id="rLimWrap">
+      <label class="field">At least (optional)<input type="number" step="0.01" min="0" name="min" value="${r.min ?? ""}" inputmode="decimal"></label>
+      <label class="field">At most (optional)<input type="number" step="0.01" min="0" name="max" value="${r.max ?? ""}" inputmode="decimal"></label>
+    </div>
+    <label class="check small" id="rCapWrap"><input type="checkbox" name="cap" ${r.capBalance ? "checked" : ""}> Never more than the balance itself (e.g. a card payment)</label>
+    <div class="two">
+      <label class="field">How often<select name="freq">${Object.entries(FREQ_LABEL).map(([k, l]) => `<option value="${k}" ${k === r.freq ? "selected" : ""}>${l}</option>`).join("")}</select></label>
+      <label class="field"><span id="rDateLab">Next date</span><input type="date" name="start" value="${esc(r.start ? nextDue(r) : today())}" required></label>
+    </div>
+    <div class="preview small" id="rPrev"></div>
+    <div class="dlg-foot">${isNew ? "" : `<button type="button" class="btn danger left" id="rDel">Remove</button>`}
+      <button class="btn" value="cancel" formnovalidate>Cancel</button><button class="btn primary" value="save">${isNew ? "Add" : "Save"}</button></div></form>`);
+  let dir = r.dir, type = r.amountType;
+  const read = () => ({ ...r, owner: ownerId, name: form.name.value.trim(), dir, amountType: type, amount: parseFloat(form.amount.value) || 0, pct: parseFloat(form.pct.value) || 0,
+    of: form.of.value, min: parseFloat(form.min.value) || null, max: parseFloat(form.max.value) || null, capBalance: form.cap.checked, freq: form.freq.value, start: form.start.value,
+    toAccount: dir === "transfer" ? form.toAccount.value : "" });
+  const update = () => {
+    $$("#rDir button").forEach(b => b.classList.toggle("on", b.dataset.v === dir));
+    $$("#rType button").forEach(b => b.classList.toggle("on", b.dataset.v === type));
+    $("#rToWrap").hidden = dir !== "transfer";
+    $("#rAmtWrap").hidden = type !== "fixed";
+    $("#rPctWrap").hidden = $("#rLimWrap").hidden = $("#rCapWrap").hidden = type === "fixed";
+    $("#rPctLab").textContent = type === "rate" ? "Rate per year (%)" : "Percent (%)";
+    $("#rDateLab").textContent = form.freq.value === "once" ? "Date" : "Next date";
+    const x = read(), v = ruleAmount(x, ownerId);
+    $("#rPrev").innerHTML = v == null ? `<span class="muted">Set a balance on ${esc(S.accounts[x.of]?.name || "that account")} to see the amount.</span>`
+      : `Comes to <b class="num">${signedAmt(v)}</b>${type !== "fixed" ? ` with today's balance — it's recalculated whenever the balance changes` : ""}.`;
+  };
+  $$("#rDir button").forEach(b => b.onclick = () => { dir = b.dataset.v; update(); });
+  $$("#rType button").forEach(b => b.onclick = () => { type = b.dataset.v; update(); });
+  form.oninput = update; form.onchange = update; update();
+  if ($("#rDel")) $("#rDel").onclick = () => {
+    const owner = S.accounts[ownerId];
+    touch(owner, { rules: { ...(owner.rules || {}), [r.id]: { ...r, deleted: true } } });
+    $("#dlg").close(); refresh(); toast("Removed");
+  };
+  form.onsubmit = e => {
+    if (e.submitter?.value !== "save") return;
+    const x = read();
+    if (!x.name || (type === "fixed" ? !x.amount : !x.pct)) { e.preventDefault(); toast(type === "fixed" ? "Add a name and an amount" : "Add a name and a percent"); return; }
+    const { owner, next, kind, ...clean } = x;
+    const acc = S.accounts[ownerId];
+    touch(acc, { rules: { ...(acc.rules || {}), [r.id]: clean } });
+    if (preset?._hideKey) { const a2 = S.accounts[ownerId]; touch(a2, { hiddenRec: [...new Set([...(a2.hiddenRec || []), preset._hideKey])] }); }
+    refresh(); toast(isNew ? "Added" : "Saved");
+  };
+}
+
+/** a payment the app found by itself: turn it into your own (editable) one, or hide it */
+function openFound(a, f) {
+  const form = dialog(`<form class="dlg" method="dialog">
+    <div class="dlg-head"><h2>${esc(payeeLabel(f.name, true))}</h2><button class="icon-btn" value="cancel" formnovalidate aria-label="Close">✕</button></div>
+    <p class="small muted" style="margin:0">Found from ${f.count} past payments · ${f.label} · last on ${dateText(f.last)} (${signedAmt(f.amount)}).</p>
+    <div class="stack-btns">
+      <button type="button" class="btn" id="fEdit">Edit it — change the amount, make it a percentage, set the date</button>
+      <button type="button" class="btn danger" id="fHide">Not recurring — hide it</button>
+    </div>
+    <div class="dlg-foot"><button class="btn" value="cancel" formnovalidate>Close</button></div></form>`);
+  $("#fHide").onclick = () => { touch(a, { hiddenRec: [...new Set([...(a.hiddenRec || []), f.key])] }); $("#dlg").close(); refresh(); toast("Hidden — tap “Show hidden” to bring it back"); };
+  $("#fEdit").onclick = () => openRule(a.id, null, {
+    name: payeeLabel(f.name, true), dir: f.amount > 0 ? "in" : "out", amountType: "fixed", amount: Math.abs(f.amount),
+    freq: f.freq, start: f.next < today() ? nextDue({ start: f.next, freq: f.freq }) : f.next, _hideKey: f.key });
+}
 
 // ------------------------------------------------------------------ quick actions
 function openTransfer() {
@@ -468,8 +619,9 @@ async function uploadStatement(a, p, file) {
     if (parsed) {
       if (parsed.kind === "ws") {
         // one Wealthsimple file has every account in it: give each account its own lines
-        for (const other of accounts()) if (other.id !== a.id && other.wsId) { const rows = parsed.rows.filter(r => r.wsAccount === other.wsId); if (rows.length) touch(other, { txns: mergeTxns(other, rows, false, fid) }); }
-        if (a.wsId) parsed.rows = parsed.rows.filter(r => r.wsAccount === a.wsId);
+        const mine = (acc, r) => (acc.wsId && r.wsAccount === acc.wsId) || (acc.wsNumber && r.wsAccount === acc.wsNumber) || (r.wsName && acc.name.replace(/^Wealthsimple\s+/, "").includes(r.wsName.replace(/^Wealthsimple\s+/, "")));
+        for (const other of accounts()) if (other.id !== a.id && other.inst === "ws") { const rows = parsed.rows.filter(r => mine(other, r)); if (rows.length) touch(other, { txns: mergeTxns(other, rows, false, fid, parsed) }); }
+        if (a.wsId || a.wsNumber) parsed.rows = parsed.rows.filter(r => mine(a, r));
       }
       ch.txns = mergeTxns({ ...a, files: ch.files }, parsed.rows, kind === "pdf", fid, parsed);
       if (parsed.balance != null && (!a.asOf || parsed.to >= a.asOf)) {
@@ -504,16 +656,10 @@ function mergeTxns(a, rows, isPdf, fid, parsed) {
     cur = cur.filter(t => !(t.date >= parsed.from && t.date <= parsed.to && (!isPdfSrc(t.src) || a.files?.[t.src]?.from === parsed.from)));
     cur.push(...clean);
   } else {
+    // a download is complete for the dates it covers, so it replaces older downloaded lines for those days
     const pdfRanges = Object.values(a.files || {}).filter(f => f.kind === "pdf");
-    const have = {};
-    for (const t of cur) { const k = [t.date, t.desc, t.amount].join("|"); have[k] = (have[k] || 0) + 1; }
-    const mine = {};
-    for (const r of clean) {
-      if (pdfRanges.some(f => r.date >= f.from && r.date <= f.to)) continue;
-      const k = [r.date, r.desc, r.amount].join("|");
-      mine[k] = (mine[k] || 0) + 1;
-      if (mine[k] > (have[k] || 0)) { cur.push(r); have[k] = mine[k]; }
-    }
+    if (parsed?.from) cur = cur.filter(t => isPdfSrc(t.src) || t.date < parsed.from || t.date > parsed.to);
+    for (const r of clean) if (!pdfRanges.some(f => r.date >= f.from && r.date <= f.to)) cur.push(r);
   }
   return cur.sort((x, y) => y.date.localeCompare(x.date));
 }
