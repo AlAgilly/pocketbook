@@ -177,8 +177,8 @@ function updateBadge() {
 }
 
 // ===================================================================== router
-const views = { overview, transactions, review, subs: subsView, import: importView, settings: settingsView };
-function current() { const v = location.hash.slice(1).split("?")[0]; return views[v] ? v : "overview"; }
+const views = { accounts: accountsView, overview, transactions, review, subs: subsView, import: importView, settings: settingsView };
+function current() { const v = location.hash.slice(1).split("?")[0]; return views[v] ? v : "accounts"; }
 function render() {
   const v = current();
   $$(".nav a").forEach(a => a.classList.toggle("active", a.dataset.view === v));
@@ -627,6 +627,7 @@ function runConvert() {
   const p = ui.pending; if (!p) return;
   // Money Manager history first so statement lines can be matched against it
   const res = E.convert(p.files, S.rules, live());
+  p.balances = res.balances; p.coverage = res.coverage;
   p.info = res.info; p.txs = res.txs;
   ui.importTab = p.txs.some(t => t.status === "new") ? "new" : "all";
 }
@@ -736,6 +737,7 @@ function drawImport() {
   if ($("#impCancel")) $("#impCancel").onclick = () => { ui.pending = null; render(); };
   if ($("#impGo")) $("#impGo").onclick = () => {
     const n = commitImport(p.txs);
+    applyStatementInfo(p);
     const keys = p.files.map(f => f.seenKey).filter(Boolean);
     if (keys.length) Store.get("seenFiles").then(seen => { seen = seen || {}; keys.forEach(k => (seen[k] = 1)); Store.set("seenFiles", seen); });
     ui.pending = null;
@@ -1100,6 +1102,7 @@ async function scanFolder(interactive) {
     // can't tell which account some files belong to: hand them to the Import page for a quick look
     for (const p of files) if (!unsure.includes(p.name)) seen[p.key] = 1;
     commitImport(res.txs.filter(t => !unsure.includes(t.file)));
+    applyStatementInfo({ balances: res.balances, coverage: res.coverage.filter(c => c.account) });
     await Store.set("seenFiles", seen);
     ui.pending = { files: files.filter(p => unsure.includes(p.name)), extra: [] };
     files.filter(p => unsure.includes(p.name)).forEach(p => (p.seenKey = p.key));
@@ -1111,6 +1114,7 @@ async function scanFolder(interactive) {
   }
   for (const p of files) seen[p.key] = 1;
   const n = commitImport(res.txs);
+  applyStatementInfo(res);
   await Store.set("seenFiles", seen);
   const rv = res.txs.filter(t => t.include && t.review).length;
   toast(n ? `Imported ${n} new transaction${n > 1 ? "s" : ""} from ${h.name}${rv ? ` · ${rv} to review` : ""}` : `Checked ${fresh.length} file${fresh.length > 1 ? "s" : ""} — nothing new`, 6000);
@@ -1411,3 +1415,287 @@ function download(name, text, type) {
   if (canFolder && (await folderHandle())) scanFolder(false);
   if ("serviceWorker" in navigator && location.protocol === "https:") navigator.serviceWorker.register("sw.js");
 })();
+
+
+// =================================================================== accounts
+/** remember statement balances and which dates each account's statements cover */
+function applyStatementInfo(res) {
+  S.balances ||= {}; S.coverage ||= {};
+  for (const b of res.balances || []) {
+    if (!b.account) continue;
+    const m = S.balances[b.account];
+    if (!m || b.asOf >= m.asOf) S.balances[b.account] = { amount: b.amount, asOf: b.asOf, source: b.source || "", updatedAt: Date.now() };
+  }
+  for (const c of res.coverage || []) {
+    if (!c.account || !c.from || !c.to) continue;
+    const list = (S.coverage[c.account] ||= []);
+    if (!list.some(r => r.from === c.from && r.to === c.to)) list.push({ from: c.from, to: c.to });
+  }
+  save();
+}
+
+const ACCT_TYPES = { bank: "Bank account", credit: "Credit card", invest: "Investment", cash: "Cash", other: "Other" };
+function acctMeta(a) {
+  const m = (S.accountMeta || {})[a] || {};
+  const guess = /credit|card|mastercard|visa|pc financial|amex/i.test(a) ? "credit"
+    : /tfsa|rrsp|fhsa|resp|invest|trade|crypto|^wealthsimple$/i.test(a) ? "invest" : /^cash$/i.test(a) ? "cash" : "bank";
+  return { type: m.type || guess, url: m.url || "", hidden: !!m.hidden };
+}
+function setAcctMeta(a, ch) {
+  S.accountMeta ||= {};
+  S.accountMeta[a] = { ...acctMeta(a), ...(S.accountMeta[a] || {}), ...ch };
+  S.accountMetaAt = Date.now(); save();
+}
+const creditSet = () => new Set(accountList().filter(a => acctMeta(a).type === "credit"));
+
+/** how one transaction moves an account's balance */
+function effectOn(t, a) {
+  if (t.type === E.EXPENSE) return t.account === a ? -t.amount : 0;
+  if (t.type === E.INCOME) return t.account === a ? t.amount : 0;
+  return (t.toAccount === a ? t.amount : 0) - (t.account === a ? t.amount : 0);
+}
+const itemEffect = (it, a) => effectOn({ type: it.type, account: it.account, toAccount: it.toAccount, amount: it.amount }, a);
+const addDaysISO = (d, n) => { const x = new Date(d + "T12:00"); x.setDate(x.getDate() + n); return x.toISOString().slice(0, 10); };
+
+/** statement balance + anything recorded after the statement date */
+function balanceOf(a, txs) {
+  const b = (S.balances || {})[a];
+  if (!b) return null;
+  let v = b.amount;
+  for (const t of txs) if (t.date > b.asOf) v += effectOn(t, a);
+  return { amount: Math.round(v * 100) / 100, asOf: b.asOf, manual: b.source === "manual" };
+}
+
+/** detected repeating items + ones added by hand, each with its account(s) */
+function expectedItems(txs) {
+  const asOf = {};
+  for (const t of txs) for (const a of [t.account, t.toAccount]) if (a && t.date > (asOf[a] || "")) asOf[a] = t.date;
+  const detected = E.detectRecurring(txs, { today: today(), asOf, credit: creditSet(), ignore: S.rules.subs_ignore || [], force: S.rules.subs_force || [] })
+    .filter(x => x.active).map(x => ({ ...x, origin: "detected" }));
+  const planned = Object.values(S.planned || {}).filter(p => !p.deleted).map(p => ({ ...p, origin: "planned", label: p.freq === "once" ? "One time" : (E.FREQ_LIST.find(f => f.key === p.freq)?.label || p.freq) }));
+  return [...detected, ...planned];
+}
+
+function accountsView(el) {
+  const txs = live();
+  const items = expectedItems(txs);
+  const horizon = addDaysISO(today(), 30);
+  const recent = addDaysISO(today(), -200);
+  const lastTx = {};
+  for (const t of txs) for (const a of [t.account, t.toAccount]) if (a && t.date > (lastTx[a] || "")) lastTx[a] = t.date;
+  const all = accountList().filter(a => a !== "Unassigned");
+  const active = all.filter(a => !acctMeta(a).hidden && ((lastTx[a] || "") >= recent || (S.balances || {})[a] || items.some(i => i.origin === "planned" && (i.account === a || i.toAccount === a))));
+  const inactive = all.filter(a => !active.includes(a));
+  const order = { bank: 0, credit: 1, invest: 2, cash: 3, other: 4 };
+  active.sort((x, y) => order[acctMeta(x).type] - order[acctMeta(y).type] || x.localeCompare(y));
+
+  const info = active.map(a => {
+    const bal = balanceOf(a, txs);
+    const mine = items.filter(i => i.account === a || i.toAccount === a);
+    const start = addDaysISO(lastTx[a] && (!bal || lastTx[a] > bal.asOf) ? lastTx[a] : (bal?.asOf || today()), 1);
+    let change = 0, soon = 0;
+    for (const it of mine) {
+      change += E.occurrences(it, start, horizon).length * itemEffect(it, a);
+      soon += E.occurrences(it, today(), horizon).length * itemEffect(it, a);
+    }
+    const rows = mine.map(it => ({ it, next: E.nextAfter(it, start), eff: itemEffect(it, a) })).sort((x, y) => x.next.localeCompare(y.next));
+    const ranges = (S.coverage || {})[a] || [];
+    const mmMonths = [...new Set(txs.filter(t => (t.account === a || t.toAccount === a) && t.source === "mm").map(t => t.date.slice(0, 7)))];
+    const first = txs.filter(t => t.account === a || t.toAccount === a).reduce((x, t) => (x < t.date ? x : t.date), "9");
+    const missing = ranges.length || bal ? E.missingMonths(ranges, { today: today(), start: first, extraMonths: mmMonths }) : [];
+    return { a, meta: acctMeta(a), bal, rows, change, soon, start, missing };
+  });
+  const known = info.filter(x => x.bal);
+  const sum = f => known.filter(f).reduce((s, x) => s + x.bal.amount, 0);
+  const assets = sum(x => x.bal.amount > 0), debts = sum(x => x.bal.amount < 0);
+  const next30 = info.reduce((s, x) => s + x.soon, 0);
+  const signed = v => `${v < 0 ? "−" : ""}${money(Math.abs(v))}`;
+  const balText = x => x.bal ? signed(x.bal.amount) : "—";
+  const asOfText = x => x.bal ? `${x.bal.manual ? "set" : "as of"} ${shortDate(x.bal.asOf)}` : "balance not set";
+
+  el.innerHTML = `<div class="page-head"><h1>Accounts</h1><div class="spacer"></div><button class="btn primary" id="addPlan">＋ Expected item</button></div>
+    ${bannersHTML()}
+    <div class="tiles">
+      <div class="tile"><div class="label">Net worth</div><div class="value num">${signed(assets + debts)}</div><div class="sub">${known.length} of ${info.length} accounts have a balance</div></div>
+      <div class="tile"><div class="label">Cash &amp; savings</div><div class="value num">${money(assets)}</div><div class="sub">&nbsp;</div></div>
+      <div class="tile"><div class="label">Owed</div><div class="value num">${money(-debts)}</div><div class="sub">credit cards</div></div>
+      <div class="tile"><div class="label">Expected next 30 days</div><div class="value num">${signed(next30)}</div><div class="sub">income minus bills, by ${shortDate(horizon)}</div></div>
+    </div>
+    <div class="acct-grid">${info.map(x => `
+      <a class="acct-card" href="#accounts" data-jump="${esc(x.a)}">
+        <div class="acct-top"><span class="acct-type">${ACCT_TYPES[x.meta.type]}</span>${x.missing.length ? `<span class="acct-warn" title="${x.missing.length} month(s) of statements missing">${x.missing.length} missing</span>` : ""}</div>
+        <div class="acct-name">${esc(x.a)}</div>
+        <div class="acct-bal num ${x.bal && x.bal.amount < 0 ? "neg" : ""}">${balText(x)}</div>
+        <div class="muted small">${asOfText(x)}</div>
+      </a>`).join("")}</div>
+    ${info.map(x => `
+    <section class="card acct-sec" id="acct-${E.hash(x.a)}">
+      <div class="acct-head">
+        <div><h2 style="margin:0">${esc(x.a)}</h2><div class="muted small">${ACCT_TYPES[x.meta.type]} · ${asOfText(x)}</div></div>
+        <div class="acct-head-r"><div class="acct-bal num ${x.bal && x.bal.amount < 0 ? "neg" : ""}">${balText(x)}</div>
+          ${x.bal && x.rows.length ? `<div class="muted small" title="Balance after the expected amounts below, up to ${shortDate(horizon)}">≈ ${signed(x.bal.amount + x.change)} by ${shortDate(horizon)}</div>` : ""}</div>
+      </div>
+      ${x.missing.length ? `<div class="missing"><div class="small"><b>Missing statements</b> <span class="muted">— download these to fill the gaps</span></div>
+        <div class="miss-list">${x.missing.map(m => `<button class="btn small miss" data-dl="${esc(x.a)}" data-month="${m}">⬇ ${monthName(m, true)}</button>`).join("")}</div>
+        <div class="dl-steps" hidden></div></div>` : ""}
+      <div class="exp-list">
+        ${x.rows.length ? x.rows.map(({ it, next, eff }) => `
+          <div class="exp ${next < today() ? "late" : ""}" data-item="${esc(it.id)}" role="button" tabindex="0">
+            <span class="exp-date num">${shortDate(next)}</span>
+            <span class="exp-main"><span class="exp-name">${esc(it.name)}</span>
+              <span class="muted small">${it.label}${it.type === E.TRANSFER ? (eff > 0 ? ` · from ${esc(it.account)}` : ` · to ${esc(it.toAccount)}`) : ""}${it.variable ? " · varies" : ""}${it.origin === "planned" ? " · added by you" : ""}${next < today() ? " · not in statements yet" : ""}</span></span>
+            <span class="exp-amt num ${eff > 0 ? "pos" : ""}">${eff > 0 ? "+" : "−"}${money(Math.abs(eff))}</span>
+          </div>`).join("") : `<p class="muted small" style="margin:6px 0">No repeating amounts found for this account yet.</p>`}
+      </div>
+      <div class="row-gap" style="margin-top:8px">
+        <button class="btn small ghost" data-add="${esc(x.a)}">＋ Add expected</button>
+        <button class="btn small ghost" data-setbal="${esc(x.a)}">Set balance</button>
+        <button class="btn small ghost" data-acctset="${esc(x.a)}">Account settings</button>
+      </div>
+    </section>`).join("")}
+    ${inactive.length ? `<details class="card" style="margin-top:12px"><summary class="muted">Older or hidden accounts (${inactive.length})</summary>
+      <div class="row-gap" style="margin-top:8px">${inactive.map(a => `<button class="btn small" data-acctset="${esc(a)}">${esc(a)}</button>`).join("")}</div></details>` : ""}
+    <p class="legend-note">Balances come from your latest statement for each account, plus anything recorded since. Expected amounts are found from repeating transactions — tap one to change it, or add your own (rent, a bill that's due, a refund you're waiting on).</p>`;
+
+  bindBanners(el);
+  $("#addPlan").onclick = () => openPlan(null, active[0]);
+  $$("[data-jump]", el).forEach(c => c.onclick = e => { e.preventDefault(); $(`#acct-${E.hash(c.dataset.jump)}`)?.scrollIntoView({ behavior: "smooth", block: "start" }); });
+  $$("[data-add]", el).forEach(b => b.onclick = () => openPlan(null, b.dataset.add));
+  $$("[data-setbal]", el).forEach(b => b.onclick = () => setBalance(b.dataset.setbal));
+  $$("[data-acctset]", el).forEach(b => b.onclick = () => openAcctSettings(b.dataset.acctset));
+  $$(".exp", el).forEach(r => {
+    const it = items.find(i => i.id === r.dataset.item);
+    r.onclick = () => openPlan(it, it.account);
+    r.onkeydown = e => { if (e.key === "Enter") r.click(); };
+  });
+  $$("[data-dl]", el).forEach(b => b.onclick = () => showDownload(b, b.dataset.dl, b.dataset.month));
+}
+
+// ---------------------------------------------------------- statement downloads
+const BANKS = [
+  { re: /^TD\b|easyweb/i, name: "TD EasyWeb", url: "https://easyweb.td.com/",
+    steps: (a, m, type) => type === "invest" && /tfsa/i.test(a) && false ? [] : [
+      "Sign in to EasyWeb.",
+      `Under <b>Accounts</b>, open <b>${esc(a)}</b>.`,
+      `Choose <b>Account Activity</b> → <b>Search by Month</b> → <b>${monthName(m)}</b>.`,
+      "Scroll to the bottom: pick <b>Spreadsheet (.csv)</b> next to Download, then <b>Download</b>.",
+      `Save the file into <b>Documents › Work › Bank Statements</b> (any subfolder). Pocketbook picks it up next time it opens.`] },
+  { re: /pc financial|pcf|president/i, name: "PC Financial", url: "https://www.pcfinancial.ca/",
+    steps: (a, m) => {
+      const [y, mo] = m.split("-").map(Number);
+      const end = new Date(y, mo, 14), endPrev = new Date(y, mo - 1, 14);
+      const fmt = d => d.toLocaleDateString("en-CA", { month: "short", day: "numeric", year: "numeric" });
+      return ["Click <b>Sign in</b> at the top of pcfinancial.ca.",
+        "Go to <b>Accounts &amp; Cards</b> → <b>Accounts</b> → your Mastercard → <b>E-statements</b>.",
+        `Download the statement ending <b>${fmt(end)}</b>, and the one ending <b>${fmt(endPrev)}</b> if you don't have it — statements run from the 15th to the 14th.`,
+        "Save the PDFs into <b>Documents › Work › Bank Statements</b>."]; } },
+  { re: /wealthsimple/i, name: "Wealthsimple", url: "https://my.wealthsimple.com/",
+    steps: (a, m) => ["Sign in to Wealthsimple on the web.",
+      "Open your <b>Profile</b> (top right) → <b>Documents</b> → <b>Generate document</b> → <b>Custom activity statement</b>.",
+      `Pick <b>${monthName(m)}</b> (first to last day) and the account <b>${esc(a)}</b> — or all accounts — and choose <b>CSV</b>.`,
+      "Save the file into <b>Documents › Work › Bank Statements</b>."] },
+];
+function bankFor(a) { return BANKS.find(b => b.re.test(a)) || null; }
+function showDownload(btn, a, m) {
+  const box = btn.closest(".missing").querySelector(".dl-steps");
+  const bank = bankFor(a), meta = acctMeta(a);
+  const url = meta.url || bank?.url;
+  if (!url) { box.hidden = false; box.innerHTML = `<p class="small">I don't know this bank's website yet. Add it in <b>Account settings</b> and this button will take you there.</p>`; return; }
+  window.open(url, "_blank", "noopener");
+  box.hidden = false;
+  box.innerHTML = `<div class="small"><b>${esc(a)} · ${monthName(m)}</b> — opened ${esc(meta.url ? "your saved statement page" : bank.name)} in a new tab.</div>
+    ${bank ? `<ol class="steps small">${bank.steps(a, m, meta.type).map(s => `<li>${s}</li>`).join("")}</ol>` : ""}
+    ${meta.url ? "" : `<p class="muted small">Tip: once you're signed in and on the download page, copy its address into <b>Account settings › Statement page</b> — this button will then go straight there (your bank asks you to sign in first if needed).</p>`}
+    <div class="row-gap"><a class="btn small" href="${esc(url)}" target="_blank" rel="noopener">Open ${esc(bank?.name || "bank")} again</a><button class="btn small ghost" data-close>Close</button></div>`;
+  $$(".miss", btn.parentElement).forEach(b => b.classList.toggle("on", b === btn));
+  $("[data-close]", box).onclick = () => { box.hidden = true; btn.classList.remove("on"); };
+}
+
+// ---------------------------------------------------------- balances & account settings
+function setBalance(a) {
+  const cur = balanceOf(a, live());
+  const isCredit = acctMeta(a).type === "credit";
+  const v = prompt(`Current balance of ${a}${isCredit ? " (amount you owe)" : ""}:`, cur ? Math.abs(cur.amount).toFixed(2) : "");
+  if (v == null || v.trim() === "") return;
+  const n = parseFloat(v.replace(/[$,\s]/g, ""));
+  if (isNaN(n)) return toast("That doesn't look like a number");
+  S.balances ||= {};
+  S.balances[a] = { amount: isCredit ? -Math.abs(n) : n, asOf: today(), source: "manual", updatedAt: Date.now() };
+  save(); render(); toast("Balance saved");
+}
+
+function openAcctSettings(a) {
+  const m = acctMeta(a), dlg = $("#editDlg"), bank = bankFor(a);
+  dlg.innerHTML = `<form class="dlg" method="dialog">
+    <div class="dlg-head"><h2 style="margin:0">${esc(a)}</h2><button class="icon-btn" value="cancel" formnovalidate aria-label="Close">✕</button></div>
+    <label class="field">Type<select name="type">${Object.entries(ACCT_TYPES).map(([k, l]) => `<option value="${k}" ${k === m.type ? "selected" : ""}>${l}</option>`).join("")}</select></label>
+    <label class="field">Statement page (optional)<input type="url" name="url" value="${esc(m.url)}" placeholder="${esc(bank?.url || "https://…")}"></label>
+    <p class="muted small" style="margin-top:-6px">Where the ⬇ buttons take you. Leave empty to use ${esc(bank?.name ? bank.name + "'s sign-in page" : "nothing")}.</p>
+    <label class="check"><input type="checkbox" name="hidden" ${m.hidden ? "checked" : ""}> Hide this account (closed or not used)</label>
+    <div class="dlg-foot"><button class="btn" value="cancel" formnovalidate>Cancel</button><button class="btn primary" value="save">Save</button></div></form>`;
+  const form = $("form", dlg);
+  form.onsubmit = e => {
+    if (e.submitter?.value !== "save") return;
+    setAcctMeta(a, { type: form.type.value, url: form.url.value.trim(), hidden: form.hidden.checked });
+    render(); toast("Saved");
+  };
+  dlg.showModal();
+}
+
+// ---------------------------------------------------------- expected items
+function openPlan(it, acct) {
+  const isNew = !it, detected = it?.origin === "detected";
+  const p = it ? { ...it } : { name: "", type: E.EXPENSE, account: acct || accountList()[0] || "", toAccount: "", amount: 0, freq: "monthly", next: addDaysISO(today(), 7), category: "", sub: "" };
+  const accts = accountList();
+  const dlg = $("#editDlg");
+  dlg.innerHTML = `<form class="dlg" method="dialog">
+    <div class="dlg-head"><h2 style="margin:0">${isNew ? "Add expected amount" : "Expected amount"}</h2><button class="icon-btn" value="cancel" formnovalidate aria-label="Close">✕</button></div>
+    ${detected ? `<p class="muted small" style="margin:0">Found automatically from ${it.charges?.length || "several"} past transactions (last on ${shortDate(it.last)}). Saving changes turns it into one you manage.</p>` : ""}
+    <div class="seg" id="ptype">${[["expense", "Bill / spending"], ["income", "Income"], ["transfer", "Transfer"]].map(([v, l]) => `<button type="button" data-v="${v}" class="${p.type === v ? "on" : ""}">${l}</button>`).join("")}</div>
+    <label class="field">Name<input type="text" name="name" value="${esc(p.name)}" required placeholder="e.g. Rent, Paycheque, Phone bill"></label>
+    <div class="two">
+      <label class="field">Amount<input type="number" step="0.01" min="0" name="amount" value="${p.amount ? (+p.amount).toFixed(2) : ""}" required inputmode="decimal"></label>
+      <label class="field">How often<select name="freq">${[...E.FREQ_LIST, { key: "once", label: "One time" }].map(f => `<option value="${f.key}" ${f.key === p.freq ? "selected" : ""}>${f.label}</option>`).join("")}</select></label>
+    </div>
+    <div class="two">
+      <label class="field">Next date<input type="date" name="next" value="${esc(E.nextAfter(p, today()) || p.next)}" required></label>
+      <label class="field"><span id="pAcctLab">Account</span><select name="account">${accts.map(a => `<option ${a === p.account ? "selected" : ""}>${esc(a)}</option>`).join("")}</select></label>
+    </div>
+    <label class="field" id="pTo">To account<select name="toAccount">${accts.map(a => `<option ${a === p.toAccount ? "selected" : ""}>${esc(a)}</option>`).join("")}</select></label>
+    <label class="field" id="pCat">Category<select name="category"></select></label>
+    <div class="dlg-foot">
+      ${isNew ? "" : `<button type="button" class="btn danger left" id="pDel">${detected ? "Not expected" : "Delete"}</button>`}
+      ${detected ? `<button type="button" class="btn ghost" id="pTx">See transactions</button>` : ""}
+      <button class="btn" value="cancel" formnovalidate>Cancel</button><button class="btn primary" value="save">Save</button>
+    </div></form>`;
+  const form = $("form", dlg);
+  let type = p.type;
+  const applyType = () => {
+    $$("#ptype button").forEach(b => b.classList.toggle("on", b.dataset.v === type));
+    $("#pTo").hidden = type !== E.TRANSFER; $("#pCat").hidden = type === E.TRANSFER;
+    $("#pAcctLab").textContent = type === E.TRANSFER ? "From account" : type === E.INCOME ? "Paid into" : "Paid from";
+    form.category.innerHTML = catOptions(type === E.INCOME ? E.INCOME : E.EXPENSE, p.type === type ? p.category : "");
+  };
+  $$("#ptype button").forEach(b => b.onclick = () => { type = b.dataset.v; applyType(); });
+  form.category.onchange = () => onCatSelect(form.category, type);
+  applyType();
+  const hideDetected = () => { S.rules.subs_ignore = [...new Set([...(S.rules.subs_ignore || []), it.id])]; save({ rules: true }); };
+  if ($("#pDel")) $("#pDel").onclick = () => {
+    if (detected) hideDetected();
+    else { S.planned[it.id] = { ...S.planned[it.id], deleted: true, updatedAt: Date.now() }; save(); }
+    dlg.close(); render(); toast(detected ? "Won't show this one again" : "Deleted");
+  };
+  if ($("#pTx")) $("#pTx").onclick = () => { dlg.close(); ui.filters = { q: it.type === E.TRANSFER ? "" : it.name, month: "", account: it.account, category: "", sub: "", type: it.type }; location.hash = "transactions"; };
+  form.onsubmit = e => {
+    if (e.submitter?.value !== "save") return;
+    const amt = Math.abs(parseFloat(form.amount.value));
+    if (!amt || !form.name.value.trim()) { e.preventDefault(); return; }
+    const id = it && !detected ? it.id : uid();
+    S.planned ||= {};
+    S.planned[id] = { id, name: form.name.value.trim(), type, account: form.account.value, toAccount: type === E.TRANSFER ? form.toAccount.value : "",
+      amount: Math.round(amt * 100) / 100, freq: form.freq.value, next: form.next.value, category: type === E.TRANSFER ? "" : form.category.value, updatedAt: Date.now() };
+    if (detected) hideDetected(); else save();
+    render(); toast("Saved");
+  };
+  dlg.showModal();
+}

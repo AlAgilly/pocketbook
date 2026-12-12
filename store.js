@@ -35,9 +35,26 @@ export function merge(a, b) {
     if (!mine || (t.updatedAt || 0) > (mine.updatedAt || 0)) txs[id] = t;
   }
   const newer = (k) => ((b[k + "At"] || 0) > (a[k + "At"] || 0) ? b : a);
+  // expected items: per id, newest edit wins (deletes are tombstones)
+  const planned = { ...(a.planned || {}) };
+  for (const [id, p] of Object.entries(b.planned || {})) if (!planned[id] || (p.updatedAt || 0) > (planned[id].updatedAt || 0)) planned[id] = p;
+  // balances: per account, the most recent statement date wins, then the newest edit
+  const balances = { ...(a.balances || {}) };
+  for (const [acct, x] of Object.entries(b.balances || {})) {
+    const m = balances[acct];
+    if (!m || x.asOf > m.asOf || (x.asOf === m.asOf && (x.updatedAt || 0) > (m.updatedAt || 0))) balances[acct] = x;
+  }
+  // statement coverage: union of date ranges
+  const coverage = {};
+  for (const src of [a.coverage || {}, b.coverage || {}])
+    for (const [acct, list] of Object.entries(src)) {
+      const seen = new Set((coverage[acct] ||= []).map(r => r.from + "|" + r.to));
+      for (const r of list) if (!seen.has(r.from + "|" + r.to)) { coverage[acct].push(r); seen.add(r.from + "|" + r.to); }
+    }
   return {
     ...a,
-    txs,
+    txs, planned, balances, coverage,
+    accountMeta: newer("accountMeta").accountMeta || {}, accountMetaAt: newer("accountMeta").accountMetaAt || 0,
     rules: newer("rules").rules, rulesAt: newer("rules").rulesAt || 0,
     categories: newer("categories").categories, categoriesAt: newer("categories").categoriesAt || 0,
     budgets: newer("budgets").budgets || {}, budgetsAt: newer("budgets").budgetsAt || 0,

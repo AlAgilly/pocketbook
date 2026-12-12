@@ -489,6 +489,7 @@ export function convert(files, rules, existing, opts = {}) {
   const history = learnHistory(live);
   const info = [], txs = [];
   const mmTxs = [];
+  const balances = [], coverage = [];
 
   for (const f of files) {
     let kind, rows, account = f.account || "", note = "";
@@ -497,6 +498,8 @@ export function convert(files, rules, existing, opts = {}) {
       if (!p) { info.push({ name: f.name, error: "Not a recognised statement PDF (PC Financial Mastercard statements are supported; for other banks download CSV instead)." }); continue; }
       kind = "card"; rows = p.rows; account = account || rules.pcf_account || "PC Financial";
       note = p.info.bal != null ? `Statement balance $${p.info.bal.toFixed(2)}` : "";
+      if (p.info.bal != null) balances.push({ account, amount: -p.info.bal, asOf: p.info.end, source: f.name });
+      coverage.push({ account, from: p.info.start, to: p.info.end });
     } else if (f.kind === "grid") {
       const mm = parseMoneyManager(f.grid, rules);
       if (mm) {
@@ -510,13 +513,32 @@ export function convert(files, rules, existing, opts = {}) {
       account = account || detectAccount(kind, rows || [], rules);
     } else {
       ({ kind, rows } = parseCSV(f.text || ""));
-      if (kind === "holdings") { info.push({ name: f.name, error: "Holdings snapshot — no transactions in this file." }); continue; }
+      if (kind === "holdings") {
+        const h = parseHoldings(f.text || "", rules);
+        balances.push(...h.map(b => ({ ...b, source: f.name })));
+        info.push({ name: f.name, done: h.length ? "Balances: " + h.map(b => `${b.account} $${b.amount.toFixed(2)}`).join(", ") : "Holdings snapshot — no linked accounts found" });
+        continue;
+      }
       account = account || (kind ? detectAccount(kind, rows, rules) : "");
     }
     if (!kind || !rows?.length) { info.push({ name: f.name, error: "Couldn't find any transactions in this file." }); continue; }
     if (kind === "ws") account = [...new Set(rows.map(r => (rules.accounts || {})[r.ws_account] || r.ws_account + " (unlinked)"))].sort().join(", ");
     info.push({ name: f.name, kind, account, rows: rows.length, note, needsAccount: !account && kind !== "ws",
                 from: rows.reduce((a, r) => a < r.date ? a : r.date, "9"), to: rows.reduce((a, r) => a > r.date ? a : r.date, "0") });
+    {
+      const from = info[info.length - 1].from, to = info[info.length - 1].to;
+      if (kind === "ws") for (const a of new Set(rows.map(r => (rules.accounts || {})[r.ws_account]).filter(Boolean))) coverage.push({ account: a, from, to });
+      else if (account && f.kind !== "pdf") {
+        coverage.push({ account, from, to });
+        // TD files carry a running balance: the newest line's balance is the account balance on that day
+        if ((kind === "bank" || kind === "card") && rows.some(r => r.balance != null)) {
+          const asc = rows[0].date <= rows[rows.length - 1].date;
+          const withBal = rows.filter(r => r.balance != null && r.date === to);
+          const last = asc ? withBal[withBal.length - 1] : withBal[0];
+          if (last) balances.push({ account, amount: kind === "card" ? -last.balance : last.balance, asOf: to, source: f.name });
+        }
+      }
+    }
     const occ = {};
     for (const row of rows) {
       if (row.date < startDate || !(row.debit || row.credit)) continue;
@@ -549,7 +571,24 @@ export function convert(files, rules, existing, opts = {}) {
     t.include = t.status === "new";
     delete t.mirror; delete t.reclaim; delete t.ref; delete t.unknownSource;
   }
-  return { info, txs: all };
+  return { info, txs: all, balances, coverage };
+}
+
+/** Wealthsimple "holdings" export: market value per account (cash + positions). */
+export function parseHoldings(text, rules = {}) {
+  const recs = readCSV(text);
+  const h = recs[0] || [];
+  const iNum = h.indexOf("Account Number"), iName = h.indexOf("Account Name"), iVal = h.indexOf("Market Value");
+  if (iNum < 0 || iVal < 0) return [];
+  const asOfM = text.match(/As of (\d{4}-\d{2}-\d{2})/);
+  const asOf = asOfM ? asOfM[1] : null;
+  const sums = {};
+  for (const r of recs.slice(1)) {
+    if (!r[iNum]) continue;
+    const acct = (rules.accounts || {})[r[iNum]] || ("Wealthsimple " + (r[iName] || r[iNum]));
+    sums[acct] = (sums[acct] || 0) + money(r[iVal]);
+  }
+  return asOf ? Object.entries(sums).map(([account, amount]) => ({ account, amount: Math.round(amount * 100) / 100, asOf })) : [];
 }
 
 function cancelReclaimed(txs) {
@@ -644,6 +683,7 @@ export function summarize(txs, month) {
 // ------------------------------------------------------------ subscriptions
 const FREQS = [
   { key: "weekly", label: "Weekly", lo: 5, hi: 9, perMonth: 52 / 12, days: 7 },
+  { key: "biweekly", label: "Every 2 weeks", lo: 12, hi: 17, perMonth: 26 / 12, days: 14 },
   { key: "monthly", label: "Monthly", lo: 25, hi: 36, perMonth: 1, months: 1 },
   { key: "bimonthly", label: "Every 2 months", lo: 54, hi: 70, perMonth: 1 / 2, months: 2 },
   { key: "quarterly", label: "Quarterly", lo: 82, hi: 100, perMonth: 1 / 3, months: 3 },
@@ -840,4 +880,123 @@ export function buildSplits(items, total) {
   const diff = Math.round((target - out.reduce((a, g) => a + g.amount, 0)) * 100) / 100;
   if (diff) { const big = out.reduce((a, g) => (g.amount > a.amount ? g : a)); big.amount = Math.round((big.amount + diff) * 100) / 100; }
   return out.sort((a, b) => b.amount - a.amount);
+}
+
+
+// ----------------------------------------------------- recurring (all kinds)
+export function nextAfter(item, d) {
+  if (item.freq === "once") return item.next;
+  const f = FREQS.find(x => x.key === item.freq) || FREQS[2];
+  let n = item.next;
+  for (let i = 0; i < 400 && n < d; i++) n = f.days ? addDays(n, f.days) : addMonths(n, f.months);
+  return n;
+}
+/** dates an item is expected on between from and to (inclusive) */
+export function occurrences(item, from, to) {
+  if (item.freq === "once") return item.next >= from && item.next <= to ? [item.next] : [];
+  const f = FREQS.find(x => x.key === item.freq) || FREQS[2];
+  const out = [];
+  let n = item.next;
+  for (let i = 0; i < 400 && n <= to; i++) { if (n >= from) out.push(n); n = f.days ? addDays(n, f.days) : addMonths(n, f.months); }
+  return out;
+}
+export const FREQ_LIST = FREQS.map(f => ({ key: f.key, label: f.label }));
+export const perMonth = freq => freq === "once" ? 0 : (FREQS.find(f => f.key === freq) || FREQS[2]).perMonth;
+
+function recurFrom(list, opts) {
+  // list: same-kind transactions sorted by date. Returns a recurring summary or null.
+  const dates = [...new Set(list.map(t => t.date))];
+  if (dates.length < (opts.min || 3)) return null;
+  const gaps = dates.slice(1).map((d, i) => days(d, dates[i]));
+  const m = median(gaps);
+  const f = FREQS.find(f => m >= f.lo && m <= f.hi);
+  if (!f) return null;
+  const ok = gaps.filter(x => x >= f.lo * 0.8 && x <= f.hi * 1.25).length;
+  if (ok < Math.ceil(gaps.length * 0.6)) return null;
+  const last = list[list.length - 1];
+  const recent = list.slice(-3).map(t => t.amount);
+  const amount = opts.useLast ? last.amount : Math.round(median(recent) * 100) / 100;
+  const next = f.days ? addDays(last.date, f.days) : addMonths(last.date, f.months);
+  const period = f.days || f.months * 30.4;
+  const asOf = (opts.asOf && opts.asOf[opts.account]) || opts.today;
+  const overdue = days(asOf > last.date ? asOf : last.date, last.date);
+  const active = overdue <= period * 1.6 + 5 && days(opts.today, last.date) <= 400;   // also drop things from long-closed accounts
+  return { freq: f.key, label: f.label, amount, monthly: amount * f.perMonth, last: last.date, next, active, charges: list.slice().reverse() };
+}
+
+function clusterBy(list, tol) {
+  const clusters = [];
+  for (const t of list) {
+    const c = tol == null ? clusters[0] : clusters.find(c => Math.abs(t.amount - c.ref) <= c.ref * tol);
+    if (c) { c.list.push(t); c.ref = t.amount; } else clusters.push({ ref: t.amount, list: [t] });
+  }
+  return clusters;
+}
+
+/**
+ * Everything that repeats, per account: bills & subscriptions (expense), pay & other income, and transfers
+ * between accounts. opts: {ignore, force, today, asOf: {account: lastStatementDate}, credit: Set of card accounts}
+ */
+export function detectRecurring(txs, opts = {}) {
+  const today = opts.today || new Date().toISOString().slice(0, 10);
+  const ignore = new Set(opts.ignore || []), credit = opts.credit || new Set();
+  const out = [];
+  for (const s of detectSubscriptions(txs, { ...opts, ignore: [] })) {
+    const id = "r" + hash("x|" + s.id);
+    if (ignore.has(id) || ignore.has(s.id)) continue;
+    out.push({ ...s, id, type: EXPENSE, toAccount: "" });
+  }
+  const live = txs.filter(t => !t.deleted).sort((a, b) => a.date.localeCompare(b.date));
+  // income: paycheques vary, so allow a wide band for salary-like deposits
+  const inc = {};
+  for (const t of live) if (t.type === INCOME && t.amount) {
+    const name = t.note || (t.raw ? cleanNote(t.raw) : "") || t.category || "Income";
+    (inc[t.account + "|" + norm(name)] ||= { name, account: t.account, list: [] }).list.push(t);
+  }
+  for (const [key, g] of Object.entries(inc)) {
+    const salary = g.list.some(t => /salary|pay|wage/i.test((t.category || "") + " " + g.name));
+    for (const c of clusterBy(g.list, salary ? null : 0.15)) {
+      const r = recurFrom(c.list, { today, asOf: opts.asOf, account: g.account, min: 3 });
+      if (!r) continue;
+      const id = "r" + hash("i|" + key + "|" + c.list[0].id);
+      if (ignore.has(id)) continue;
+      const last = c.list[c.list.length - 1];
+      out.push({ ...r, id, type: INCOME, name: g.name, account: g.account, toAccount: "", category: last.category, sub: last.sub, variable: salary });
+    }
+  }
+  // transfers: card payments vary in size, savings transfers are usually fixed
+  const tr = {};
+  for (const t of live) if (t.type === TRANSFER && t.amount && t.account && t.toAccount && t.account !== t.toAccount)
+    (tr[t.account + "→" + t.toAccount] ||= { account: t.account, toAccount: t.toAccount, list: [] }).list.push(t);
+  for (const [key, g] of Object.entries(tr)) {
+    const toCard = credit.has(g.toAccount);
+    for (const c of clusterBy(g.list, toCard ? null : 0.2)) {
+      const r = recurFrom(c.list, { today, asOf: opts.asOf, account: g.account, min: 3, useLast: !toCard });
+      if (!r) continue;
+      const id = "r" + hash("t|" + key + "|" + c.list[0].id);
+      if (ignore.has(id)) continue;
+      out.push({ ...r, id, type: TRANSFER, name: toCard ? `Payment to ${g.toAccount}` : `Transfer to ${g.toAccount}`, account: g.account, toAccount: g.toAccount, category: "", sub: "", variable: toCard });
+    }
+  }
+  return out;
+}
+
+/** Months (YYYY-MM) in the window with no statement coverage. ranges: [{from,to}], extraMonths: months known from other history */
+export function missingMonths(ranges, { today, start, extraMonths = [] } = {}) {
+  const covered = new Set();
+  for (const r of ranges) for (let d = r.from; d && d <= r.to; d = addDays(d, 1)) covered.add(d);
+  const have = new Set(extraMonths);
+  const out = [];
+  const t = new Date(today + "T12:00");
+  for (let i = 12; i >= 1; i--) {
+    const m = new Date(t.getFullYear(), t.getMonth() - i, 1);
+    const key = `${m.getFullYear()}-${String(m.getMonth() + 1).padStart(2, "0")}`;
+    if (start && key < start.slice(0, 7)) continue;
+    if (have.has(key)) continue;
+    const dim = new Date(m.getFullYear(), m.getMonth() + 1, 0).getDate();
+    let n = 0;
+    for (let d = 1; d <= dim; d++) if (covered.has(`${key}-${String(d).padStart(2, "0")}`)) n++;
+    if (n < dim - 4) out.push(key);
+  }
+  return out;
 }

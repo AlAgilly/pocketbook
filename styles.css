@@ -310,3 +310,30 @@ pre.ocr { white-space: pre-wrap; font-size: 12px; max-height: 200px; overflow: a
 .split-box { display: grid; gap: 6px; background: var(--surface-2); border-radius: 10px; padding: 10px 12px; }
 .split-line { display: flex; justify-content: space-between; gap: 10px; font-size: 14px; }
 .dim { opacity: .55; }
+
+.acct-grid { display: grid; grid-template-columns: repeat(auto-fill, minmax(200px, 1fr)); gap: 10px; margin-bottom: 18px; }
+.acct-card { display: block; text-decoration: none; color: inherit; background: var(--surface); border: 1px solid var(--line); border-radius: var(--radius); padding: 12px 14px; box-shadow: var(--shadow); }
+.acct-card:hover { border-color: var(--accent); }
+.acct-top { display: flex; justify-content: space-between; gap: 6px; font-size: 12px; color: var(--text-3); }
+.acct-warn { color: var(--warn); background: var(--warn-soft); border-radius: 99px; padding: 0 7px; font-weight: 600; }
+.acct-name { font-weight: 600; margin-top: 2px; white-space: nowrap; overflow: hidden; text-overflow: ellipsis; }
+.acct-bal { font-size: 22px; font-weight: 650; letter-spacing: -.02em; }
+.acct-bal.neg { color: var(--bad); }
+.acct-sec { margin-bottom: 12px; scroll-margin-top: 16px; }
+.acct-head { display: flex; justify-content: space-between; align-items: flex-start; gap: 12px; margin-bottom: 10px; }
+.acct-head-r { text-align: right; }
+.missing { background: var(--warn-soft); border-radius: 10px; padding: 10px 12px; margin-bottom: 10px; display: grid; gap: 8px; }
+.miss-list { display: flex; flex-wrap: wrap; gap: 6px; }
+.miss.on { border-color: var(--accent); color: var(--accent); }
+.dl-steps { background: var(--surface); border-radius: 10px; padding: 10px 12px; display: grid; gap: 6px; }
+.exp-list { display: grid; }
+.exp { display: grid; grid-template-columns: 64px 1fr auto; gap: 10px; align-items: center; padding: 9px 4px; border-top: 1px solid var(--line); cursor: pointer; }
+.exp:hover { background: var(--surface-2); }
+.exp-date { color: var(--text-2); font-size: 13px; }
+.exp.late .exp-date { color: var(--warn); }
+.exp-main { display: grid; min-width: 0; }
+.exp-name { font-weight: 550; white-space: nowrap; overflow: hidden; text-overflow: ellipsis; }
+.exp-amt { font-weight: 600; white-space: nowrap; }
+.exp-amt.pos { color: var(--good); }
+@media (max-width: 760px) { .acct-grid { grid-template-columns: repeat(2, minmax(0, 1fr)); } .acct-bal { font-size: 19px; } }
+.acct-card { min-width: 0; }
