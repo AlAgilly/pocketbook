@@ -1,7 +1,7 @@
 {
   "name": "Pocketbook",
   "short_name": "Pocketbook",
-  "description": "Private personal finance tracker",
+  "description": "Pocketbook",
   "start_url": "./",
   "scope": "./",
   "display": "standalone",
