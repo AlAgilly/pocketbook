@@ -124,7 +124,7 @@ function render() {
   views[v]($("#main"));
 }
 function emptyView(title) { return el => { el.innerHTML = `<h1>${title}</h1><div class="empty">Nothing here yet.</div>`; }; }
-window.addEventListener("hashchange", () => { ui.open = null; ui.q = ""; ui.limit = 150; render(); $("#main").focus({ preventScroll: true }); window.scrollTo(0, 0); });
+window.addEventListener("hashchange", () => { ui.open = null; ui.q = ""; ui.limit = 50; render(); $("#main").focus({ preventScroll: true }); window.scrollTo(0, 0); });
 
 // ------------------------------------------------------------------ accounts tab
 const ICONS = {
@@ -263,7 +263,7 @@ function accountPage(el) {
   const rec = txns.length ? P.recurring(txns, { asOf: lastTx }) : [];
   const q = (ui.q || "").trim().toLowerCase();
   const shown = q ? txns.filter(t => (t.desc + " " + payeeLabel(t.desc) + " " + Math.abs(t.amount).toFixed(2)).toLowerCase().includes(q)) : txns;
-  const lim = ui.limit || 150;
+  const lim = ui.limit || 50;
   const byMonth = {};
   for (const t of shown.slice(0, lim)) (byMonth[t.date.slice(0, 7)] ||= []).push(t);
   const monthTotals = m => { let i = 0, o = 0; for (const t of shown) if (t.date.startsWith(m)) t.amount > 0 ? (i += t.amount) : (o -= t.amount); return [i, o]; };
@@ -303,7 +303,7 @@ function accountPage(el) {
           <span class="tx-main"><span class="tx-name">${esc(name)}</span>${name.toUpperCase() !== t.desc.toUpperCase() ? `<span class="tx-raw">${esc(t.desc)}</span>` : ""}</span>
           <span class="tx-amt num ${t.amount > 0 ? "pos" : ""}">${signedAmt(t.amount)}</span></div>`; }).join("")}`; }).join("")
         || (txns.length ? `<p class="muted small" style="padding:0 14px">Nothing matches.</p>` : "")}
-        ${shown.length > lim ? `<div style="text-align:center;padding:10px"><button class="btn small" id="more">Show more (${shown.length - lim} left)</button></div>` : ""}</div>
+        ${shown.length > lim ? `<div style="text-align:center;padding:10px"><button class="btn small" id="more">Show ${Math.min(50, shown.length - lim)} more (${shown.length - lim} left)</button></div>` : ""}</div>
     </section>
 
     <details class="group stmt-box" ${openP || ui.stmtsOpen ? "open" : ""}>
@@ -328,8 +328,8 @@ function accountPage(el) {
   $("#dEdit").onclick = () => openAccount(a);
   $("#dBal").onclick = () => setBalance(a);
   const box = $(".stmt-box", el); box.ontoggle = () => { ui.stmtsOpen = box.open; };
-  if ($("#txq")) $("#txq").oninput = e => { ui.q = e.target.value; ui.limit = 150; const pos = e.target.selectionStart; accountPage(el); const n = $("#txq"); n.focus(); n.setSelectionRange(pos, pos); };
-  if ($("#more")) $("#more").onclick = () => { ui.limit = lim + 300; accountPage(el); };
+  if ($("#txq")) $("#txq").oninput = e => { ui.q = e.target.value; ui.limit = 50; const pos = e.target.selectionStart; accountPage(el); const n = $("#txq"); n.focus(); n.setSelectionRange(pos, pos); };
+  if ($("#more")) $("#more").onclick = () => { ui.limit = lim + 50; accountPage(el); };
   $$("[data-chip]", el).forEach(b => b.onclick = () => { ui.open = ui.open === b.dataset.chip ? null : b.dataset.chip; accountPage(el); });
   $$("[data-go]", el).forEach(b => b.onclick = () => window.open(b.dataset.go, "_blank", "noopener"));
   $$("[data-view]", el).forEach(b => b.onclick = () => viewFile(a, b.dataset.view, openP));
