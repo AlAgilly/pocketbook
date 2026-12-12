@@ -54,7 +54,7 @@ export function merge(a, b) {
   const docs = { ...(a.docs || {}) };
   for (const [id, x] of Object.entries(b.docs || {})) if (!docs[id] || (x.updatedAt || 0) > (docs[id].updatedAt || 0)) docs[id] = x;
   return {
-    ...a,
+    ...b, ...a,          // keep anything the other side has that this version doesn't know about yet
     txs, planned, balances, coverage, docs,
     accountMeta: newer("accountMeta").accountMeta || {}, accountMetaAt: newer("accountMeta").accountMetaAt || 0,
     rules: newer("rules").rules, rulesAt: newer("rules").rulesAt || 0,
