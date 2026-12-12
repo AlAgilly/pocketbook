@@ -262,7 +262,12 @@ export function recurring(txns, { asOf } = {}) {
       if (c) { c.list.push(t); c.ref = Math.abs(t.amount); } else clusters.push({ ref: Math.abs(t.amount), list: [t] });
     }
     let found = clusters.map(c => ({ list: c.list, r: regular(c.list, ref), variable: false })).filter(x => x.r);
-    if (!found.length) { const r = regular(list, ref); if (r) found = [{ list, r, variable: true }]; }      // e.g. a phone bill that changes
+    if (!found.length && list.length >= 4) {                                                            // e.g. a phone bill that changes
+      const a = list.map(t => Math.abs(t.amount)), mean = a.reduce((x, y) => x + y, 0) / a.length;
+      const sd = Math.sqrt(a.reduce((x, y) => x + (y - mean) ** 2, 0) / a.length);
+      const r = sd / mean <= 0.6 ? regular(list, ref) : null;
+      if (r) found = [{ list, r, variable: true }];
+    }
     for (const { list: l, r, variable } of found) {
       const names = {}; for (const t of l) names[t.name] = (names[t.name] || 0) + 1;
       const name = Object.entries(names).sort((a, b) => b[1] - a[1])[0][0];

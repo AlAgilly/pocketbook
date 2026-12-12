@@ -26,7 +26,12 @@ function toast(msg, ms = 3200) {
 }
 
 let syncTimer;
+let dataRev = 0;
+const memo = {};
+/** cache a calculation until the data changes */
+const cached = (key, fn) => (memo[key]?.rev === dataRev ? memo[key].v : (memo[key] = { rev: dataRev, v: fn() }).v);
 function save() {
+  dataRev++;
   Store.set("state2", S);
   if (settings.sync) { clearTimeout(syncTimer); syncTimer = setTimeout(() => doSync(), 2500); }
 }
@@ -37,6 +42,7 @@ async function doSync(manual) {
   setSyncText("Syncing…");
   try {
     S = await Store.sync(settings.sync, S);
+    dataRev++;
     await Store.set("state2", S);
     settings.lastSync = Date.now(); settings.lastError = "";
     await Store.set("settings", settings);
@@ -237,7 +243,7 @@ function rowHTML(a) {
       <span class="row-sub">${limit ? `${a.last4 ? `•••• ${a.last4} · ` : ""}<b class="left-amt">${amt(left)}</b> left to spend of ${amt(limit)}` : esc(sub)}</span>
       ${limit ? `<span class="bar ${pct < 10 ? "low" : pct < 25 ? "mid" : ""}"><span style="width:${pct}%"></span></span>` : ""}
     </span>
-    <span class="row-r"><span class="row-amt num ${a.balance < 0 ? "neg" : ""}">${a.balance == null ? `<span class="muted">—</span>` : a.type === "credit" ? amt(owed) : amt(a.balance)}</span>
+    <span class="row-r"><span class="row-amt num ${a.balance < 0 ? "neg" : ""}">${freshDot(a)} ${a.balance == null ? `<span class="muted">—</span>` : a.type === "credit" ? amt(owed) : amt(a.balance)}</span>
       ${limit ? `<span class="muted small">owed · ${pct}% left</span>` : ""}</span>
     <svg class="chev-r" viewBox="0 0 24 24"><path d="M9 6l6 6-6 6"/></svg>
   </button>`;
@@ -253,6 +259,9 @@ function payeeLabel(desc, ready, amount) {
   const p = ready ? desc : P.payee(desc, amount);
   return nice(p).replace(/(PC Money Account )?…(\d{4})/, (m, pre, d) => { const a = accounts().find(a => a.last4 === d || a.name.includes(d)); return a ? displayName(a) : m; });
 }
+/** how fresh a balance is: "fresh" (≤ 7 days), "aging" (≤ 30), "stale" */
+const freshness = a => { if (!a.asOf) return "none"; const d = (Date.now() - Date.parse(a.asOf + "T12:00")) / 864e5; return d <= 7 ? "fresh" : d <= 30 ? "aging" : "stale"; };
+const freshDot = a => a.balance == null ? "" : `<span class="fresh ${freshness(a)}" title="${{ fresh: "Up to date", aging: "A few weeks old", stale: "Over a month old — update it" }[freshness(a)] || ""}"></span>`;
 /** account name without a "(0973)" that just repeats its last 4 digits */
 const displayName = a => a.last4 ? a.name.replace(new RegExp("\\s*\\(" + a.last4 + "\\)"), "") : a.name;
 const digits = a => a.last4 ? `•••• ${a.last4}` : "";
@@ -278,7 +287,7 @@ function accountPage(el) {
   const txns = a.txns || [];
   const lastTx = txns.reduce((m, t) => (t.date > m ? t.date : m), "");
   const hiddenRec = new Set(a.hiddenRec || []);
-  const found = (txns.length ? P.recurring(txns, { asOf: lastTx }) : []).map(r => ({ ...r, key: recKey(r) }));
+  const found = cached("rec:" + a.id, () => (txns.length ? P.recurring(txns, { asOf: lastTx }) : [])).map(r => ({ ...r, key: recKey(r) }));
   const rec = [
     ...found.filter(r => !hiddenRec.has(r.key)).map(r => ({ ...r, kind: "found" })),
     ...myRules(a.id).map(r => ({ ...r, kind: "mine" })),
@@ -300,13 +309,16 @@ function accountPage(el) {
     <button class="det-bal" id="dBal">
       <span class="muted small">${a.type === "credit" ? "Owed" : "Balance"}</span>
       <span class="num big ${a.balance < 0 && a.type !== "credit" ? "neg" : ""}">${a.balance == null ? "Set balance" : a.type === "credit" ? amt(-a.balance) : amt(a.balance)}</span>
-      <span class="muted small">${a.balance == null ? "tap to enter it" : (a.balanceSource === "manual" ? "updated " : "from statement, ") + dateText(a.asOf) + " · tap to update"}</span>
+      <span class="muted small">${a.balance == null ? "tap to enter it" : `${freshDot(a)} ${a.balanceSource === "manual" ? "updated " : "from statement, "}${dateText(a.asOf)} · tap to update`}</span>
       ${a.type === "credit" && a.limit && a.balance != null ? (() => { const used = Math.max(0, -a.balance), left = Math.max(0, a.limit - used), pct = Math.min(100, Math.round(used / a.limit * 100));
         return `<span class="bar big used ${pct > 90 ? "low" : pct > 75 ? "mid" : ""}"><span style="width:${Math.max(pct, used ? 1 : 0)}%"></span></span>
           <span class="small"><b>${amt(used)}</b> used of your ${amt(a.limit)} limit (${pct}%) · <b class="left-amt">${amt(left)}</b> left</span>`; })() : ""}
     </button>
+    ${(() => { const nx = pairEvents(forecast(30).events.filter(e => e.date >= today() && (e.id === a.id))).slice(0, 3);
+      return nx.length ? `<div class="next-strip">${nx.map(e => `<div class="nx"><span class="muted small">${dateText(e.date)}</span><span class="nx-name">${esc(e.pair ? `${displayName(S.accounts[e.from])} → ${displayName(S.accounts[e.to])}` : e.name)}</span><b class="num ${e.amt > 0 && !e.pair ? "pos" : ""}">${e.pair ? "⇄ " + amt(e.amt) : signedAmt(e.amt)}</b></div>`).join("")}</div>` : ""; })()}
+    <div class="seg ap-tabs">${[["activity", "Activity"], ["recurring", "Recurring"], ["statements", "Statements"]].map(([k, l]) => `<button data-tab="${k}" class="${(ui.apTab || "activity") === k ? "on" : ""}">${l}</button>`).join("")}</div>
 
-    <section class="group">
+    <section class="group" data-pane="recurring">
       <div class="group-head static"><span>Recurring</span><button class="btn small ghost" id="addRule">＋ Add</button></div>
       <div class="rows">${rec.length ? rec.map(r => {
         if (r.kind === "mine") {
@@ -329,7 +341,7 @@ function accountPage(el) {
         ${hiddenCount ? `<button class="btn small ghost" id="showHidden" style="margin:4px 6px">Show ${hiddenCount} hidden</button>` : ""}</div>
     </section>
 
-    <section class="group">
+    <section class="group" data-pane="activity">
       <div class="group-head static"><span>Transactions</span><span class="muted small">${txns.length ? `${txns.length} since ${dateText(txns[txns.length - 1].date)}` : ""}</span></div>
       ${txns.length ? `<div class="tx-search"><input type="search" id="txq" placeholder="Search payee or amount" value="${esc(ui.q || "")}" aria-label="Search transactions"></div>` : ""}
       <div class="tx-list">${Object.entries(byMonth).map(([m, list]) => { const [i, o] = monthTotals(m); return `
@@ -342,7 +354,7 @@ function accountPage(el) {
         ${shown.length > lim ? `<div style="text-align:center;padding:10px"><button class="btn small" id="more">Show ${Math.min(50, shown.length - lim)} more (${shown.length - lim} left)</button></div>` : ""}</div>
     </section>
 
-    <details class="group stmt-box" ${openP || ui.stmtsOpen ? "open" : ""}>
+    <details class="group stmt-box" data-pane="statements" open>
       <summary class="group-head"><span>Statements</span><span class="muted small">${ps.length ? (missing.length ? `${missing.length} of ${ps.length} missing` : "all saved") : "none expected yet"}</span></summary>
       <div class="det-sec" style="padding:0 14px 14px">
       <div class="chips">${ps.slice().reverse().map(p => `<button class="chip ${a.have?.[p] ? "have" : "miss"} ${openP === p ? "on" : ""}" data-chip="${p}">${a.have?.[p] ? (filesFor(a, p).length ? "📄" : "✓") : "⬇"} ${esc(periodText(a, p))}</button>`).join("")}</div>
@@ -367,7 +379,9 @@ function accountPage(el) {
   $$("[data-found]", el).forEach(b => b.onclick = () => { ui.histAll = false; openFound(a, found.find(r => r.key === b.dataset.found)); });
   if ($("#showHidden")) $("#showHidden").onclick = () => { touch(a, { hiddenRec: [] }); refresh(); toast("Hidden payments are back"); };
   $("#dBal").onclick = () => setBalance(a);
-  const box = $(".stmt-box", el); box.ontoggle = () => { ui.stmtsOpen = box.open; };
+  const tab = openP ? "statements" : (ui.apTab || "activity");
+  $$("[data-pane]", el).forEach(x => (x.hidden = x.dataset.pane !== tab));
+  $$("[data-tab]", el).forEach(b => b.onclick = () => { ui.apTab = b.dataset.tab; ui.open = null; accountPage(el); });
   if ($("#txq")) $("#txq").oninput = e => { ui.q = e.target.value; ui.limit = 50; const pos = e.target.selectionStart; accountPage(el); const n = $("#txq"); n.focus(); n.setSelectionRange(pos, pos); };
   if ($("#more")) $("#more").onclick = () => { ui.limit = lim + 50; accountPage(el); };
   $$("[data-chip]", el).forEach(b => b.onclick = () => { ui.open = ui.open === b.dataset.chip ? null : b.dataset.chip; accountPage(el); });
@@ -633,6 +647,7 @@ function openManage() {
       <button type="button" class="btn small ghost" data-hide="${a.id}">${a.hidden ? "Show" : "Hide"}</button><button type="button" class="btn small" data-medit="${a.id}">Edit</button></div>`).join("")}</div>
     ${canWatch ? `<div class="m-sync"><div><b>Statements folder</b><div class="muted small">${settings.folderName ? `Watching “${esc(settings.folderName)}” — new statements are added when you open the app${settings.folderScan ? ` · checked ${new Date(settings.folderScan).toLocaleString([], { month: "short", day: "numeric", hour: "numeric", minute: "2-digit" })}` : ""}` : "Pick the folder you save statements to; new ones are added automatically when you open Pocketbook on this computer."}</div></div>
       <div class="row-gap">${settings.folderName ? `<button type="button" class="btn small" id="mScan">Check now</button>` : ""}<button type="button" class="btn small ghost" id="mFolder">${settings.folderName ? "Change" : "Choose folder"}</button></div></div>` : ""}
+    <div class="m-sync"><div><b>PIN lock</b><div class="muted small">${settings.pin ? "On for this device" : "Off"}</div></div><div class="row-gap"><button type="button" class="btn small ghost" id="mPin">${settings.pin ? "Change" : "Turn on"}</button></div></div>
     <div class="m-sync"><div><b>Sync between devices</b><div class="muted small">${esc(syncStatus())}${settings.sync ? ` · ${esc(settings.sync.repo)}` : ""}</div></div>
       <div class="row-gap">${settings.sync ? `<button type="button" class="btn small" id="mSyncNow">Sync now</button>` : ""}<button type="button" class="btn small ghost" id="mSync">${settings.sync ? "Settings" : "Set up"}</button></div></div>
     <div class="dlg-foot"><button class="btn primary" value="cancel" formnovalidate>Done</button></div></form>`);
@@ -640,6 +655,7 @@ function openManage() {
   $$("[data-medit]", form).forEach(b => b.onclick = () => openAccount(S.accounts[b.dataset.medit]));
   if ($("#mSyncNow")) $("#mSyncNow").onclick = () => { $("#dlg").close(); doSync(true); };
   $("#mSync").onclick = openSync;
+  $("#mPin").onclick = openPin;
   if ($("#mFolder")) $("#mFolder").onclick = () => { $("#dlg").close(); chooseFolder(); };
   if ($("#mScan")) $("#mScan").onclick = () => { $("#dlg").close(); scanFolder(true); };
 }
@@ -920,7 +936,8 @@ function ruleAmountWith(r, viewId, bal) {
  * Returns { series: {id: [{d, v}]}, events: [{date, id, name, amt, after, kind}], start }
  * Series start today; accounts whose balance is older get their missed items applied first (marked estimated).
  */
-function forecast(days = 60) {
+function forecast(days = 60) { return cached("fc:" + days + ":" + today(), () => forecastRun(days)); }
+function forecastRun(days) {
   const t0 = today(), end = addDaysISO(t0, days);
   const list = accounts().filter(a => !a.hidden && a.balance != null);
   const bal = {}, asOf = {};
@@ -930,7 +947,7 @@ function forecast(days = 60) {
     const txns = a.txns || [];
     const lastTx = txns.reduce((m, t) => (t.date > m ? t.date : m), "");
     const hiddenRec = new Set(a.hiddenRec || []);
-    if (txns.length) for (const r of P.recurring(txns, { asOf: lastTx })) {
+    if (txns.length) for (const r of cached("rec:" + a.id, () => P.recurring(txns, { asOf: lastTx }))) {
       if (hiddenRec.has(recKey(r))) continue;
       let d = r.next;
       for (let i = 0; i < 400 && d <= end; i++, d = stepDate(d, r.freq)) if (d > asOf[a.id]) evs.push({ date: d, id: a.id, name: payeeLabel(r.name, true), fixed: r.amount, kind: "found" });
@@ -1396,12 +1413,62 @@ async function scanFolder(interactive) {
   else if (interactive) toast(`No new statements in ${h.name}`);
 }
 
+// ------------------------------------------------------------------ PIN lock
+async function pinHash(pin, salt) {
+  const buf = await crypto.subtle.digest("SHA-256", new TextEncoder().encode(salt + ":" + pin));
+  return [...new Uint8Array(buf)].map(b => b.toString(16).padStart(2, "0")).join("");
+}
+function showLock() {
+  if (!settings.pin || $("#lock")) return;
+  const el = document.createElement("div");
+  el.id = "lock"; el.className = "lock";
+  el.innerHTML = `<div class="lock-box"><img src="icons/icon.svg" width="48" height="48" alt=""><h2>Pocketbook is locked</h2>
+    <input type="password" id="pinIn" inputmode="numeric" autocomplete="off" maxlength="8" placeholder="PIN" aria-label="PIN"><p class="muted small" id="pinMsg">&nbsp;</p></div>`;
+  document.body.appendChild(el);
+  let tries = 0;
+  const inp = $("#pinIn"); inp.focus();
+  inp.oninput = async () => {
+    if (inp.value.length < 4) return;
+    if (await pinHash(inp.value, settings.pin.salt) === settings.pin.hash) { el.remove(); return; }
+    if (inp.value.length >= settings.pin.len) {
+      tries++; inp.value = ""; $("#pinMsg").textContent = tries >= 5 ? "Too many tries — wait 30 seconds" : "Wrong PIN";
+      if (tries >= 5) { inp.disabled = true; setTimeout(() => { inp.disabled = false; tries = 0; $("#pinMsg").innerHTML = "&nbsp;"; inp.focus(); }, 30000); }
+    }
+  };
+}
+let hiddenAt = 0;
+document.addEventListener("visibilitychange", () => {
+  if (document.hidden) hiddenAt = Date.now();
+  else if (settings.pin && Date.now() - hiddenAt > 5 * 60 * 1000) showLock();
+});
+function openPin() {
+  const has = !!settings.pin;
+  const form = dialog(`<form class="dlg" method="dialog"><div class="dlg-head"><h2>${has ? "PIN lock" : "Lock with a PIN"}</h2><button class="icon-btn" value="cancel" formnovalidate aria-label="Close">✕</button></div>
+    <p class="muted small" style="margin:0">Asks for a PIN when you open Pocketbook on this device, and after 5 minutes away. It's a privacy screen for this device — it doesn't encrypt your data or change your GitHub copy.</p>
+    <label class="field">${has ? "New PIN (4–8 digits)" : "PIN (4–8 digits)"}<input type="password" name="pin" inputmode="numeric" pattern="\\d{4,8}" maxlength="8" autocomplete="new-password"></label>
+    <label class="field">Type it again<input type="password" name="pin2" inputmode="numeric" maxlength="8" autocomplete="new-password"></label>
+    <div class="dlg-foot">${has ? `<button type="button" class="btn danger left" id="pinOff">Turn off</button>` : ""}<button class="btn" value="cancel" formnovalidate>Cancel</button><button class="btn primary" value="save">Save PIN</button></div></form>`);
+  if ($("#pinOff")) $("#pinOff").onclick = async () => { settings.pin = null; await Store.set("settings", settings); $("#dlg").close(); toast("PIN lock turned off"); };
+  form.onsubmit = async e => {
+    if (e.submitter?.value !== "save") return;
+    e.preventDefault();
+    const pin = form.pin.value.trim();
+    if (!/^\d{4,8}$/.test(pin)) return toast("Use 4 to 8 digits");
+    if (pin !== form.pin2.value.trim()) return toast("The two PINs don't match");
+    const salt = crypto.getRandomValues(new Uint32Array(2)).join("-");
+    settings.pin = { salt, hash: await pinHash(pin, salt), len: pin.length };
+    await Store.set("settings", settings);
+    $("#dlg").close(); toast("PIN saved on this device");
+  };
+}
+
 // ------------------------------------------------------------------ boot
 (async function boot() {
   try {
     S = (await Store.get("state2")) || S;
     settings = { ...settings, ...((await Store.get("settings")) || {}) };   // reuses sync set up in the previous version
   } catch (e) { toast("Couldn't open storage: " + e.message, 8000); }
+  showLock();
   render();
   document.addEventListener("dragover", e => { if ([...(e.dataTransfer?.types || [])].includes("Files")) e.preventDefault(); });
   document.addEventListener("drop", e => { if (e.dataTransfer?.files?.length) { e.preventDefault(); importFiles([...e.dataTransfer.files]); } });
